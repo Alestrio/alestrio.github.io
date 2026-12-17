@@ -286,29 +286,104 @@ Puisque nous disposons désormais d'un accès root au système embarqué, une au
 
 C'est cette piste que nous allons explorer dans un premier temps, avant d'envisager des modifications plus profondes du firmware.
 
-# 4. Premier contournement : blackhole réseau depuis la caméra
+# Premier contournement : blackhole réseau depuis la caméra
 
-## 4.1 Idée
+Puisque nous disposons d'un accès root au système embarqué, il est possible d'intervenir directement sur la **table de routage de la caméra**. Cette approche présente un intérêt particulier à ce stade de l'investigation : elle ne nécessite aucune modification du firmware, ne dépend pas de la configuration du pare-feu externe et reste facilement réversible.
 
-Comme l’accès telnet est disponible, ajouter une route spécifique vers une gateway inexistante pour empêcher la caméra de joindre une IP cloud donnée.
+L'objectif est de rendre inaccessible une destination distante identifiée précédemment, tout en conservant le fonctionnement normal du réseau local.
 
-IP observée, en utilisant netstat -tunp
+## Principe du détournement de route
 
-```sh
+Pour rappel, la commande `netstat -tunp` nous a permis d'identifier une connexion sortante vers l'adresse suivante :
+
+```text
 3.124.225.12:8883
 ```
 
-Ajout d'une route mauvaise :
+En fonctionnement normal, les paquets destinés à cette adresse sont transmis à la passerelle par défaut de la caméra, qui se charge ensuite de les acheminer vers Internet.
+
+Cependant, le routage IP repose sur le principe du **Longest Prefix Match** : lorsqu'il existe plusieurs routes correspondant à une adresse de destination, la route possédant le préfixe le plus spécifique est sélectionnée.
+
+Il est donc possible d'ajouter une route spécifique `/32` vers cette adresse IP, en lui associant une passerelle qui n'est pas en mesure d'acheminer les paquets.
 
 ```sh
 route add -host 3.124.225.12 gw 192.168.1.31
 ```
 
-peu importe ce qu'est 31, ,ce ne sera pas un routeur, alors en effet, il y aura un léger trafic et quelues requêtes ARP, mais c'est pas méchant.
+L'adresse `192.168.1.31` est choisie arbitrairement sur le réseau local, à condition qu'elle ne corresponde pas à un équipement capable de router ce trafic.
 
-## 4.2 Script persistant dans /etc/conf
+Le comportement recherché est le suivant :
 
-Créer le script :
+```text
+                         Caméra LSC
+                        192.168.1.12
+                              |
+                     Table de routage
+                              |
+              +---------------+---------------+
+              |                               |
+      Destination quelconque          3.124.225.12/32
+              |                               |
+      Passerelle par défaut            192.168.1.31
+              |                               |
+           Internet                    Pas de routage
+                                              X
+```
+
+La route spécifique prend ainsi le dessus sur la route par défaut pour cette unique destination.
+
+Si aucun équipement ne possède l'adresse `192.168.1.31`, le système tente de résoudre son adresse MAC à l'aide de requêtes ARP. En l'absence de réponse, les paquets ne peuvent pas être transmis.
+
+Il ne s'agit donc pas, au sens strict, d'une route de type `blackhole` telle qu'elle peut être configurée avec les outils réseau Linux modernes, mais plutôt d'un **détournement volontaire vers un prochain saut inaccessible**.
+
+Cette méthode reste néanmoins intéressante compte tenu de l'environnement Linux relativement minimaliste de la caméra.
+
+## Vérification de la table de routage
+
+Une fois la route ajoutée, il est possible de vérifier sa présence avec la commande suivante :
+
+```sh
+route -n
+```
+
+L'entrée recherchée est de la forme suivante :
+
+```text
+Destination     Gateway         Genmask          Flags Iface
+3.124.225.12    192.168.1.31    255.255.255.255  UGH   wlan0
+```
+
+Les indicateurs associés à cette route permettent de préciser son fonctionnement :
+
+| Indicateur | Signification |
+|---|---|
+| `U` | La route est active (Up). |
+| `G` | La route utilise une passerelle (Gateway). |
+| `H` | La route concerne un hôte unique (Host). |
+
+Le masque `255.255.255.255` confirme que cette modification ne concerne qu'une seule adresse IP.
+
+Les communications avec les autres destinations, notamment le client RTSP local, ne sont donc pas directement affectées par cette modification.
+
+L'intérêt de cette méthode est également sa réversibilité. Il suffit de supprimer la route pour retrouver le comportement réseau initial :
+
+```sh
+route del -host 3.124.225.12
+```
+
+Aucun fichier système ni composant applicatif n'a été modifié.
+
+## Automatisation du blocage
+
+L'ajout manuel d'une route est suffisant pour réaliser un premier essai, mais présente un inconvénient évident : la modification de la table de routage est **volatile**.
+
+Lors d'un redémarrage de la caméra, le noyau reconstruit sa configuration réseau et la route ajoutée manuellement disparaît.
+
+L'idée est donc de créer un script capable de réappliquer automatiquement cette configuration.
+
+Le répertoire `/etc/conf`, contrairement à la majorité du système de fichiers de la caméra, est accessible en écriture et conserve son contenu après redémarrage. Il constitue donc un emplacement intéressant pour stocker ce script.
+
+Le script suivant est créé directement depuis la session telnet :
 
 ```sh
 cat > /etc/conf/block_tuya_cloud.sh <<'EOF'
@@ -327,39 +402,91 @@ while [ $i -lt 30 ]; do
     i=$((i+1))
 done
 
-# Nettoyage puis ajout route blackhole
+# Nettoyage puis ajout de la route
 route del -host "$CLOUD_IP" 2>/dev/null
 route add -host "$CLOUD_IP" gw "$BLACKHOLE_GW"
 
-# Log minimal
-echo "$(date) blackhole $CLOUD_IP via $BLACKHOLE_GW" >> /tmp/block_tuya_cloud.log
+# Journalisation
+echo "$(date) blackhole $CLOUD_IP via $BLACKHOLE_GW" \
+    >> /tmp/block_tuya_cloud.log
+
 route -n >> /tmp/block_tuya_cloud.log
 EOF
 ```
+
+Le script est ensuite rendu exécutable :
 
 ```sh
 chmod +x /etc/conf/block_tuya_cloud.sh
 ```
 
-Test manuel :
+Son fonctionnement est relativement simple :
+
+1. Attendre que l'interface Wi-Fi `wlan0` dispose d'une adresse IP, pendant une durée maximale d'environ 60 secondes.
+2. Supprimer une éventuelle route précédemment configurée vers l'adresse cloud.
+3. Ajouter la nouvelle route.
+4. Enregistrer la date d'exécution et l'état de la table de routage dans un fichier de log.
+
+La suppression préalable de la route permet notamment de relancer le script plusieurs fois sans accumuler les entrées de routage.
+
+La journalisation dans `/tmp` est volontaire : à ce stade, il s'agit uniquement de conserver des informations de diagnostic pendant les essais, sans générer d'écritures répétées dans la mémoire flash.
+
+Le script peut alors être testé manuellement :
 
 ```sh
 /etc/conf/block_tuya_cloud.sh
+
+cat /tmp/block_tuya_cloud.log
 route -n
 ```
 
-Résultat attendu :
+La présence de la route dans la table permet de vérifier que la configuration a bien été appliquée. En revanche, elle ne suffit pas à démontrer que l'ensemble des communications cloud est effectivement interrompu.
 
-```sh
-Destination     Gateway         Genmask         Flags Iface
-3.124.225.12    192.168.1.31    255.255.255.255 UGH   wlan0
-```
+## Limites de cette première approche
 
-Rollback :
+Bien que simple à mettre en œuvre, cette méthode présente plusieurs limitations.
 
-```sh
-route del -host 3.124.225.12
-```
+### Une dépendance à l'adresse IP distante
+
+Le blocage repose sur une adresse IP observée à un instant donné.
+
+Rien ne garantit que l'infrastructure Tuya utilise systématiquement cette même adresse. Le SDK embarqué pourrait notamment disposer de plusieurs serveurs, de mécanismes de découverte dynamique, de serveurs de secours ou encore d'un cache local des destinations distantes.
+
+Il suffirait alors que la caméra établisse une connexion vers une autre adresse IP pour contourner cette configuration, sans même avoir conscience du blocage initial.
+
+### Le comportement applicatif reste inchangé
+
+La modification intervient uniquement au niveau du routage IP.
+
+Le processus `dgiot` continue donc potentiellement à tenter de communiquer avec les services distants. Selon son implémentation, cela pourrait entraîner des tentatives de reconnexion périodiques, des expirations de temporisation ou de nouvelles résolutions DNS.
+
+Autrement dit, nous ne désactivons pas le cloud : nous empêchons simplement la caméra d'atteindre l'une de ses destinations.
+
+### Une persistance encore incomplète
+
+Le script est bien stocké dans un répertoire persistant, mais rien ne garantit son exécution lors du démarrage de la caméra.
+
+Il faut ici distinguer trois éléments :
+
+| Élément | Persistance après redémarrage |
+|---|---|
+| Script dans `/etc/conf` | Oui |
+| Route dans la table de routage | Non |
+| Logs dans `/tmp` | Non |
+
+Pour rendre le mécanisme réellement autonome, il reste donc à identifier un moyen d'exécuter le script après chaque démarrage.
+
+## Bilan et nouvelle problématique
+
+Cette première approche ne constitue pas une solution complète de suppression du cloud Tuya. Elle permet néanmoins de disposer d'un mécanisme de blocage local, ciblé, réversible et indépendant de l'infrastructure réseau externe.
+
+Surtout, elle fait apparaître une nouvelle problématique, plus intéressante du point de vue du reverse engineering :
+
+**Comment faire exécuter automatiquement un script personnalisé au démarrage d'un système Linux embarqué dont le système de fichiers racine est en lecture seule ?**
+
+Sur une distribution Linux classique, il suffirait de créer un service, une tâche cron ou de modifier un script d'initialisation. Sur cette caméra, les possibilités sont nettement plus limitées.
+
+Nous allons donc nous intéresser à l'organisation du système de fichiers, à la séquence de démarrage de la caméra, puis aux différents points d'accroche potentiellement exploitables au sein de son firmware.
 
 # 5. Contraintes, fausses pistes et premiers enseignements
 
