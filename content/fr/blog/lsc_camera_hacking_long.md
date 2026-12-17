@@ -601,132 +601,114 @@ Il va désormais falloir comprendre plus précisément ce que contient `dgiot`, 
 
 Pour cela, nous allons quitter temporairement le shell de la caméra et travailler directement sur une copie de son firmware.
 
-# 6. Extraction et analyse de dgiot
+# Du firmware au premier patch fonctionnel
 
-## 6.1 Méthode TFTP
+Les premiers essais ont montré qu’il était possible de modifier le comportement de `dgiot` en intervenant directement sur les chaînes de caractères de son exécutable. Mais entre les connexions cloud toujours présentes et les redémarrages intempestifs, cette approche atteint rapidement ses limites.
 
-Windows : utilisation d'un server tftp temporaire : https://github.com/PJO2/tftpd64/releases/
+Avant d’aller plus loin, il devient nécessaire de mettre en place un environnement d’analyse plus propre, dans lequel nous pourrons travailler sur des copies du firmware et tester nos modifications sans risquer de rendre la caméra inutilisable.
 
-## 6.2 Sauvegarde complète de la flash
+## Sauvegarder le firmware
 
-Avant toute tentative de modification persistante, une copie brute de chaque partition MTD a été réalisée sur la carte SD.
+Avant toute manipulation potentiellement irréversible, je commence par sauvegarder le contenu de la mémoire flash de la caméra.
 
-La disposition déclarée par le noyau a d’abord été vérifiée :
+Sous Linux, les mémoires flash des systèmes embarqués sont généralement exposées à travers le sous-système **MTD** (*Memory Technology Device*).
+
+La commande suivante permet de consulter le partitionnement reconnu par le noyau :
 
 ```sh
 cat /proc/mtd
 ls -l /dev/mtd*
 ```
 
-Puis les partitions ont été copiées sans transformation :
+Les différentes partitions contiennent notamment le bootstrap, le bootloader U-Boot, son environnement, le noyau Linux, le système de fichiers racine et la configuration persistante de la caméra.
+
+L’accès root obtenu précédemment permet de lire directement ces partitions depuis le système en fonctionnement. Je sauvegarde donc leur contenu brut sur la carte SD :
 
 ```sh
 mkdir -p /mnt/dump
-```
 
-```sh
 for m in /dev/mtd[0-9]*; do
     name=$(basename "$m")
     cat "$m" > "/mnt/dump/$name.bin"
 done
 ```
 
+Je génère également un fichier d’empreintes et une archive de la configuration :
+
 ```sh
 md5sum /mnt/dump/*.bin > /mnt/dump/md5sums.txt
 tar czf /mnt/dump/etc_conf.tar.gz /etc/conf
 ```
 
-Cette étape produit :
+Nous disposons ainsi d’une copie des partitions pour travailler hors caméra et d’une référence à laquelle comparer les futures images modifiées.
 
-```sh
-mtd0_bootstrap.bin
-mtd1_uboot-env.bin
-mtd2_uboot.bin
-mtd3_kernel.bin
-mtd4_rootfs.bin
-mtd5_config.bin
-etc_conf.tar.gz
-md5sums.txt
-```
+Cette sauvegarde sera également utile si une modification du firmware tourne mal. Elle ne constitue toutefois pas, à elle seule, une garantie de récupération : encore faut-il disposer d’un moyen de réécrire la flash. Nous reviendrons sur ce point lors de l’analyse du bootloader.
 
-L’objectif est double :
+## Extraire le système de fichiers
 
-- disposer d’une sauvegarde avant tout repack ou flash ;
-- travailler hors caméra sur des copies reproductibles.
+La partition `mtd4` contient le système de fichiers racine SquashFS que nous avons rencontré précédemment.
 
-Le dump de la RAM complète n’a volontairement pas été réalisé. Il pourrait devenir utile plus tard pour retrouver des domaines dynamiques, des structures runtime ou des secrets chargés en mémoire, mais il apporte moins de valeur immédiate qu’un dump fiable de la flash et de la configuration.
-
-## 6.3 Extraction du rootfs
-
-Le SquashFS a été extrait avec Binwalk :
+Pour en extraire le contenu, j’utilise **Binwalk**, un outil d’analyse de firmwares capable d’identifier et d’extraire différents formats de données au sein d’une image binaire.
 
 ```sh
 binwalk -e mtd4_rootfs.bin
 ```
 
-Le système de fichiers obtenu se trouve dans :
+On récupère ainsi une copie de l’arborescence Linux de la caméra :
 
-dump/_mtd4_rootfs.bin.extracted/squashfs-root
-
-Les premières cibles retrouvées sont :
-
-usr/bin/dgiot
-usr/bin/daemon
-lib/libIOTCAPIs.so
-lib/libAVAPIs.so
-lib/libsCHL.so
-usr/init/app_init.sh
-etc/init.d/rcS
-
-Leur identification a été vérifiée avec :
-
-```sh
-file usr/bin/dgiot
-file usr/bin/daemon
-file lib/libIOTCAPIs.so
-file lib/libAVAPIs.so
-file lib/libsCHL.so
+```text
+squashfs-root/
+├── bin/
+├── etc/
+│   └── init.d/
+│       └── rcS
+├── lib/
+│   ├── libIOTCAPIs.so
+│   ├── libAVAPIs.so
+│   └── libsCHL.so
+└── usr/
+    ├── bin/
+    │   ├── daemon
+    │   └── dgiot
+    └── init/
+        └── app_init.sh
 ```
 
-Résultat structurant :
+Nous retrouvons les scripts d’initialisation étudiés précédemment, les deux exécutables applicatifs, ainsi que plusieurs bibliothèques partagées.
 
-- dgiot est un ELF ARM non stripped ;
-- daemon est stripped ;
-- les bibliothèques IOTC/AV/SCHL sont stripped.
+L’utilisation de la commande `file` sur ces différents binaires révèle une information particulièrement intéressante :
 
-Le fait que dgiot conserve sa table de symboles rend possible une analyse CLI précise, même sans décompilateur graphique.
+| Binaire | Type | Symboles |
+|---|---|---|
+| `dgiot` | Exécutable ELF ARM | Non stripped |
+| `daemon` | Exécutable ELF ARM | Stripped |
+| `libIOTCAPIs.so` | Bibliothèque partagée | Stripped |
+| `libAVAPIs.so` | Bibliothèque partagée | Stripped |
+| `libsCHL.so` | Bibliothèque partagée | Stripped |
 
-## 6.4 Première cartographie dynamique de dgiot
+Contrairement aux autres composants, `dgiot` conserve sa table de symboles.
 
-Depuis le rootfs extrait :
+Lors de la compilation d’un programme, les noms de nombreuses fonctions et variables peuvent être conservés dans le fichier ELF. Ces informations sont souvent supprimées lors de la production d’un firmware afin de réduire sa taille.
 
-```sh
-mkdir -p ../../analysis
-```
+Ici, elles sont toujours présentes. Nous n’avons pas le code source, mais nous disposons d’une partie du vocabulaire utilisé par les développeurs pour structurer leur application.
 
-```sh
-readelf -h usr/bin/dgiot \\
-  > ../../analysis/dgiot.elf_header.txt
-```
+Cela va considérablement faciliter la suite de l’analyse.
 
-```sh
-readelf -d usr/bin/dgiot \\
-  > ../../analysis/dgiot.dynamic.txt
-```
+## Ouvrir la boîte noire dgiot
+
+Je commence par examiner la structure de l’exécutable avec quelques outils classiques :
 
 ```sh
-readelf -Ws usr/bin/dgiot \\
-  > ../../analysis/dgiot.symbols.txt
+readelf -h usr/bin/dgiot
+readelf -d usr/bin/dgiot
+readelf -Ws usr/bin/dgiot
 ```
 
-Les dépendances dynamiques ont été isolées avec :
+Ces commandes permettent respectivement de consulter l’en-tête ELF, les informations de liaison dynamique et les tables de symboles.
 
-```sh
-grep NEEDED ../../analysis/dgiot.dynamic.txt
-```
+Parmi les dépendances dynamiques, on retrouve notamment :
 
-Elles comprennent notamment :
-
+```text
 libAVAPIs.so
 libIOTCAPIs.so
 libsCHL.so
@@ -734,60 +716,27 @@ libpthread.so.0
 libdl.so.0
 libstdc++.so.6
 libc.so.0
+```
 
-La pile TUTK/IOTC n’est donc pas seulement présente dans le firmware : elle est explicitement liée à dgiot.
+Les deux premières bibliothèques correspondent à la pile TUTK/IOTC, utilisée notamment pour établir des communications P2P entre des équipements connectés et leurs clients distants.
 
-Les imports observés incluent :
+Plusieurs fonctions associées apparaissent dans les symboles importés par `dgiot` :
 
+```text
 IOTC_Initialize2
 IOTC_Device_Login
 IOTC_Listen
 IOTC_Session_Check
 IOTC_Session_Close
-IOTC_Session_Channel_ON
-IOTC_Session_Channel_OFF
 IOTC_Set_Max_Session_Number
-IOTC_Set_Device_Name
-
-## 6.5 Analyse des chaînes de dgiot et des bibliothèques P2P
-
-Les chaînes ont été conservées dans des fichiers séparés :
-
-```sh
-strings -a usr/bin/dgiot \\
-  > ../../analysis/dgiot.strings.txt
 ```
 
-```sh
-strings -a lib/libIOTCAPIs.so \\
-  > ../../analysis/libIOTCAPIs.strings.txt
-```
+La recherche de chaînes de caractères dans l’exécutable fait également apparaître des noms de fichiers sources :
 
-```sh
-strings -a lib/libAVAPIs.so \\
-  > ../../analysis/libAVAPIs.strings.txt
-```
-
-```sh
-strings -a lib/libsCHL.so \\
-  > ../../analysis/libsCHL.strings.txt
-```
-
-Puis les termes utiles ont été regroupés :
-
-```sh
-grep -Ei \\
-'tuya|mqtt|p2p|iotc|tutk|cloud|dns|rtsp|onvif|stun|turn|relay|login|connect|8883|1443|8554|watchdog|wdt|dlopen|dlsym' \\
-../../analysis/*.txt \\
-> ../../analysis/interesting_hits.txt
-```
-
-Cette recherche a mis en évidence des unités provenant directement du SDK et de l’application :
-
+```text
 Tuya.cpp
 tuya_main.cpp
 tuya_ipc_p2p.cpp
-tuya_ipc_p2p.c
 tuya_ipc_mqt_proccess.c
 mqtt_client.c
 direct_conect_tuya.c
@@ -800,389 +749,242 @@ tuya_relay_session.c
 live_rtsp.cpp
 VideoRTSPMan.cpp
 Wdt.c
-
-Conclusion : dgiot est un binaire monolithique qui contient une part importante du SDK Tuya, en plus de charger les bibliothèques TUTK dynamiques.
-
-## 6.6 Méthode retenue sans Ghidra
-
-Ghidra n’était pas disponible dans l’environnement d’analyse. Ce n’est pas bloquant car dgiot n’est pas stripped.
-
-La chaîne d’outils retenue est volontairement simple :
-
-```sh
-binwalk / unsquashfs
-file
-readelf
-nm / c++filt
-strings
-objdump ARM
-grep
-xxd
-Python ou dd pour les patchs reproductibles
 ```
 
-Une version démanglée des symboles C++ a d’abord été créée :
+Ces noms donnent une première idée de l’organisation interne de l’application.
 
-```sh
-readelf -Ws usr/bin/dgiot |
-  c++filt \\
-  > ../../analysis/dgiot.symbols.demangled.txt
+On commence notamment à distinguer plusieurs ensembles fonctionnels :
+
+```text
+dgiot
+ │
+ ├── Acquisition et traitement audio/vidéo
+ ├── Serveur RTSP local
+ ├── SDK Tuya
+ │    ├── MQTT
+ │    ├── Communications P2P
+ │    ├── STUN / NAT traversal
+ │    └── Relais réseau
+ ├── Bibliothèques TUTK / IOTC
+ └── Gestion du watchdog
 ```
 
-Puis les fonctions candidates ont été extraites :
+Il ne s’agit pas encore d’un véritable graphe d’appels, mais d’une première cartographie basée sur les chaînes, les symboles et les dépendances du binaire. La présence d’une fonctionnalité dans le firmware ne prouve pas nécessairement qu’elle est utilisée sur notre modèle de caméra.
 
-```sh
-grep -Ei \\
-'CTuya|initP2p|initp2pServer|p2p|mqtt|cloud|direct|IOTC|rtsp|watchdog|wdt|tuya_ipc|tuya_iot' \\
-../../analysis/dgiot.candidates.txt
-```
+Cette organisation laisse néanmoins entrevoir une possibilité intéressante : si le RTSP et les communications cloud sont suffisamment indépendants au sein de `dgiot`, nous pourrions intervenir sur leur initialisation respective plutôt que de bloquer aveuglément les communications réseau.
 
-Les chaînes avec leurs offsets fichier ont également été générées :
+Pour la suite, je travaille principalement avec les outils suivants :
 
-```sh
-strings -a -tx usr/bin/dgiot \\
-  > ../../analysis/dgiot.strings.offsets.txt
-```
+| Outil | Utilisation |
+|---|---|
+| `strings` | Recherche de chaînes et d’offsets |
+| `readelf` | Analyse de la structure ELF |
+| `nm` | Extraction des symboles |
+| `c++filt` | Démanglage des noms de fonctions C++ |
+| `objdump` | Désassemblage ARM |
+| `xxd` | Inspection hexadécimale |
+| Python | Automatisation des modifications binaires |
 
-```sh
-grep -Ei \\
-'mqtt ok|p2p v3 init ok|mqtt p2p LISTEN|Failed to create RTSP|initP2p|initp2pServer|IOTC_Device_Login|IOTC_Initialize2|direct connect|cloud' \\
-../../analysis/dgiot.strings.offsets.txt \\
-> ../../analysis/dgiot.runtime_strings_hits.txt
-```
+Ghidra n’étant pas disponible dans mon environnement d’analyse, je vais essentiellement travailler en ligne de commande. La présence des symboles rend cette approche tout à fait envisageable.
 
-Enfin, les relocations IOTC ont été recherchées :
+## Valider le premier patch applicatif
 
-```sh
-readelf -r usr/bin/dgiot |
-  grep -Ei 'IOTC|AV_|TUTK|P2P' \\
-  > ../../analysis/dgiot.iotc.relocs.txt
-```
+Avant de commencer à modifier des instructions ARM, je souhaite valider une hypothèse plus simple : peut-on modifier une commande shell existante dans `dgiot` pour lui faire exécuter notre script de blocage réseau ?
 
-## 6.7 Première stratégie de patch envisagée
-
-Trois niveaux de patch ont été comparés.
-
-## Niveau 1 — fonctions haut niveau de dgiot
-
-Cibles envisagées :
-
-initP2p()
-initp2pServer()
-fonction de démarrage du SDK Tuya
-fonction d’initialisation MQTT/cloud
-
-Avantages :
-
-- frontière fonctionnelle claire ;
-- moins de risque de casser les sockets locales ;
-- possibilité de préserver RTSP et ONVIF.
-
-## Niveau 2 — appels ou bibliothèque IOTC
-
-Une autre possibilité serait de neutraliser les appels :
-
-IOTC_Initialize2
-IOTC_Device_Login
-IOTC_Listen
-
-ou de remplacer libIOTCAPIs.so par une bibliothèque stub exportant les mêmes symboles.
-
-Cette approche a été gardée en réserve car elle est plus basse dans la pile et suppose de reproduire correctement le comportement attendu par dgiot.
-
-## Niveau 3 — primitives réseau globales
-
-Cibles possibles mais volontairement écartées en première intention :
-
-connect
-send
-recv
-gethostbyname
-TLS connect
-DNS interne
-
-Ces primitives sont partagées avec RTSP, ONVIF et d’autres threads. Les patcher globalement ferait courir un risque important de régression ou de reboot.
-
-La décision prise à ce stade est donc :
-
-1. confirmer que RTSP est initialisé séparément ;
-2. neutraliser d’abord la pile P2P ;
-3. vérifier stabilité, watchdog et RTSP ;
-4. neutraliser MQTT/cloud dans une seconde étape ;
-5. ne reconstruire le firmware qu’après validation runtime.
-
-# 7. Premier patch runtime et piège du watchdog
-
-## 7.1 Objectif de l’essai
-
-À ce stade, le but n’est pas encore de modifier le firmware de manière persistante. L’objectif est plus limité : vérifier qu’un dgiot modifié peut démarrer en runtime, exécuter un hook contrôlé, conserver le RTSP local, et appliquer le blocage cloud sans casser la caméra.
-
-La stratégie retenue consiste à remplacer une commande hardcodée non critique dans dgiot.bin par un appel vers un script persistant situé dans /etc/conf.
-
-Chaîne originale repérée dans le binaire :
+Pour rappel, nous avions identifié cette commande à l’offset fichier `0x3a6c50` :
 
 ```sh
 touch /tmp/no_voice_prompt_flag
 ```
 
-Chaîne de remplacement :
+Sur une copie du binaire, je remplace cette chaîne par :
 
 ```sh
 /etc/conf/x &
 ```
 
-Ce choix est volontairement conservateur : on ne touche pas à telnetd &, ce qui évite de perdre l’accès de secours à la caméra.
-
-## 7.2 Patch du binaire
-
-Le patch est appliqué sur une copie locale de dgiot.bin :
+Le script `/etc/conf/x` sert simplement de point d’entrée vers le mécanisme de blocage développé précédemment, avec une trace permettant de vérifier son exécution :
 
 ```sh
-cp bins/dgiot.bin bins/dgiot_patched.bin
-printf '/etc/conf/x & ' | dd of=bins/dgiot_patched.bin bs=1 seek=$((0x3a6c50)) conv=notrunc
-```
-
-Vérification minimale :
-
-```sh
-strings -a -tx bins/dgiot_patched.bin | grep -E '/etc/conf/x|telnetd'
-```
-
-Résultat utile :
-
-```sh
-3a6c50 /etc/conf/x &
-3a727c telnetd &
-```
-
-Le hook est donc bien injecté, et la commande de lancement de telnet reste intacte.
-
-## 7.3 Script appelé par le hook
-
-Le script /etc/conf/x sert uniquement de point d’entrée. Il appelle le script de blocage cloud déjà préparé, puis écrit un log temporaire permettant de vérifier son exécution.
-
-```sh
-cat > /etc/conf/x <<'EOF'
 #!/bin/sh
 
 /etc/conf/block_tuya_cloud.sh
 echo "$(date) /etc/conf/x executed" >> /tmp/etc_conf_x.log
-EOF
 ```
 
-```sh
-chmod +x /etc/conf/x
-```
+La commande originale de lancement de Telnet reste volontairement intacte.
 
-Test manuel rapide :
+Pour transférer rapidement les différentes versions du binaire vers la caméra, j’utilise un serveur TFTP temporaire sur ma machine d’analyse, avec [Tftpd64](https://github.com/PJO2/tftpd64/releases/).
 
-```sh
-/etc/conf/x
-cat /tmp/etc_conf_x.log
-cat /tmp/block_tuya_cloud.log
-route -n
-```
-
-La route blackhole attendue apparaît bien :
+Depuis la caméra :
 
 ```sh
-3.124.225.12 via 192.168.1.31
-```
+tftp -g -r dgiot_patched.bin \
+    -l /dev/dgiot_patched.bin 192.168.1.11
 
-## 7.4 Validation du hook en runtime
-
-Le binaire patché est transféré sur la caméra, puis lancé manuellement sans remplacer encore le binaire original du rootfs.
-
-```sh
-tftp -g -r dgiot_patched.bin -l /dev/dgiot_patched.bin 192.168.1.11
 chmod +x /dev/dgiot_patched.bin
-cd /usr/bin
-/dev/dgiot_patched.bin &
 ```
 
-Au premier lancement, le hook ne s’exécute pas forcément : la branche contenant la commande patchée dépend de l’état interne de la caméra. Pour forcer le passage dans cette branche, les fichiers de contrôle liés au prompt vocal ont été ajustés :
+Cela permet de tester un exécutable depuis une zone temporaire, sans modifier le système racine.
 
-```sh
-rm -f /etc/conf/voice_prompt_flag
-touch /etc/conf/reboot.log
-sync
-```
+La commande détournée n’est cependant pas exécutée systématiquement. Elle appartient à une branche conditionnelle liée à la gestion des annonces vocales après redémarrage.
 
-Après relance, le hook est bien atteint :
+Après avoir ajusté l’état des fichiers associés à cette fonctionnalité et relancé le binaire, je retrouve finalement la trace attendue :
 
+```text
 Mon Jun 22 23:20:41 UTC 2026 /etc/conf/x executed
-
-Et la route de blocage est présente :
-
-```sh
-3.124.225.12    192.168.1.31    255.255.255.255 UGH   wlan0
 ```
 
-Conclusion locale : le patch fonctionne. Quand la branche est atteinte, dgiot_patched.bin exécute bien /etc/conf/x, et le script peut appliquer le blocage réseau.
+La table de routage contient également notre entrée :
 
-## 7.5 Limite immédiate : rien n’est encore persistant
+```text
+3.124.225.12  192.168.1.31  255.255.255.255  UGH  wlan0
+```
 
-Après reboot, les logs dans /tmp disparaissent, la route blackhole aussi, et le processus actif redevient le dgiot original.
+Nous avons donc réussi à modifier le comportement de l’application sans disposer de son code source.
 
-C’est attendu :
+Cela reste une preuve de concept : après redémarrage, la caméra utilise toujours le binaire original présent dans le SquashFS.
 
-- /tmp est volatile ;
-- /dev est volatile ;
-- le binaire patché n’a pas encore été réintégré dans le rootfs ;
-- le rootfs SquashFS reste en lecture seule.
+Mais un autre problème vient perturber les essais.
 
-À ce stade, le patch est donc une preuve de concept runtime, pas encore une modification durable.
+## Le piège du watchdog
 
-## 7.6 Le problème inattendu : le watchdog
+Depuis les premiers tests, le remplacement à chaud de `dgiot` provoque régulièrement un redémarrage de la caméra.
 
-Lors des essais de remplacement de dgiot à chaud, la caméra finit par redémarrer. Le premier réflexe serait d’accuser le patch, mais le problème vient en réalité du watchdog.
+Les logs du binaire modifié affichent notamment :
 
-La caméra expose un watchdog matériel :
+```text
+open watchdog dev fail
+err(wdt_keep_alive,22): Bad file descriptor
+```
+
+Un watchdog matériel est un mécanisme de surveillance destiné à redémarrer un système lorsqu’il ne répond plus correctement.
+
+Son fonctionnement repose sur un compteur que le logiciel doit réinitialiser périodiquement. Si l’application se bloque et cesse de réinitialiser ce compteur, le watchdog finit par déclencher un redémarrage.
+
+```text
+Fonctionnement normal
+
+Application ── heartbeat ──► Watchdog
+    │                            │
+    └── Continue de fonctionner  └── Compteur réinitialisé
+
+
+Application bloquée
+
+Application ────── X ──────► Watchdog
+                                 │
+                                 └── Expiration → RESET
+```
+
+Sur notre caméra, ce mécanisme est exposé à travers `/dev/watchdog`.
 
 ```sh
-ls -l /dev/*watch* /dev/wdt* 2>/dev/null
-cat /proc/misc 2>/dev/null | grep -i watch
+ls -l /dev/watchdog
 dmesg | grep -Ei 'watchdog|wdt'
 ```
 
-Résultat :
+```text
+crw-------  1 root root  10, 130  /dev/watchdog
 
-```sh
-crw-------    1 root     root       10, 130 Jan  1  1970 /dev/watchdog
-130 watchdog
-[    6.748227] fh_wdt: [wdt] set topval: 5
-[    6.748398] fh_wdt: [wdt] set topval: 8
+[6.748227] fh_wdt: [wdt] set topval: 5
+[6.748398] fh_wdt: [wdt] set topval: 8
 ```
 
-Un kicker externe naïf ne peut pas l’ouvrir :
+À première vue, le problème pourrait simplement venir du délai entre l’arrêt de `dgiot` et le démarrage de son remplaçant.
 
+Pourtant, une tentative d’ouverture du périphérique retourne :
+
+```text
 can't create /dev/watchdog: Device or resource busy
-
-Cela indique qu’un autre processus possède déjà /dev/watchdog.
-
-## 7.7 Le vrai piège : héritage du file descriptor watchdog
-
-L’inspection des file descriptors révèle le point clé :
-
-```sh
-PID=124 COMM=dgiot   FD=/proc/124/fd/3 -> /dev/watchdog
-PID=136 COMM=telnetd FD=/proc/136/fd/3 -> /dev/watchdog
 ```
 
-dgiot ouvre bien le watchdog, mais telnetd en hérite aussi. La cause probable est classique : dgiot lance telnetd sans marquer le file descriptor du watchdog en close-on-exec.
+Pourquoi le périphérique reste-t-il occupé alors que l’application originale a été arrêtée ?
 
-La conséquence est piégeuse :
+Pour comprendre, j’inspecte les descripteurs de fichiers ouverts par les différents processus, à travers `/proc/<PID>/fd`.
 
-1. on tue dgiot depuis la session telnet ;
-2. telnetd reste vivant ;
-3. telnetd garde /dev/watchdog ouvert ;
-4. le nouveau dgiot_nocloud.bin ne peut plus ouvrir proprement le watchdog ;
-5. le thread FeedDog échoue ;
-6. la caméra reboot.
+Le résultat est assez inattendu :
 
-Le reboot n’est donc pas une preuve que le patch réseau casse la caméra. C’est principalement un problème d’héritage de descripteur.
+```text
+PID=124 COMM=dgiot
+    FD=/proc/124/fd/3 -> /dev/watchdog
 
-## 7.8 Remplacement runtime propre de dgiot
-
-Le remplacement à chaud doit donc être fait par un script détaché qui :
-
-- ferme les file descriptors hérités ;
-- tue dgiot et telnetd ;
-- lance le binaire patché ;
-- relance ensuite telnetd ;
-- vérifie que seul le nouveau dgiot possède /dev/watchdog.
-
-Version condensée du script utilisé :
-
-```sh
-cat > /tmp/swap_nocloud_cleanfd.sh <<'EOF'
-#!/bin/sh
-
-PATCHED="/mnt/dgiot_nocloud.bin"
-LOG="/tmp/swap_nocloud_cleanfd.log"
-
-echo "=== $(date) scheduled clean-fd swap ===" >> "$LOG"
-sleep 2
-
-# Fermer les FD hérités de la session telnet, notamment /dev/watchdog.
-exec 3>&-
-exec 4>&-
-exec 5>&-
-exec 6>&-
-exec 7>&-
-exec 8>&-
-exec 9>&-
-
-chmod +x "$PATCHED"
-
-killall -9 dgiot 2>/dev/null
-killall -9 dgiot_nocloud.bin 2>/dev/null
-killall -9 telnetd 2>/dev/null
-
-sleep 1
-
-cd /usr/bin || exit 1
-"$PATCHED" >> /tmp/dgiot_nocloud_stdout.log 2>&1 &
-
-sleep 2
-telnetd &
-
-sleep 2
-ps | grep -E 'dgiot|telnetd' | grep -v grep >> "$LOG"
-
-for p in /proc/[0-9]*; do
-    pid="${p#/proc/}"
-    comm="$(cat "$p/comm" 2>/dev/null)"
-    if ls -l "$p/fd" 2>/dev/null | grep -q '/dev/watchdog'; then
-        echo "--- PID=$pid COMM=$comm ---" >> "$LOG"
-        ls -l "$p/fd" 2>/dev/null | grep '/dev/watchdog' >> "$LOG"
-    fi
-done
-EOF
+PID=136 COMM=telnetd
+    FD=/proc/136/fd/3 -> /dev/watchdog
 ```
 
-```sh
-chmod +x /tmp/swap_nocloud_cleanfd.sh
-/tmp/swap_nocloud_cleanfd.sh >/tmp/swap_cleanfd_launcher.log 2>&1 &
+Le serveur Telnet possède lui aussi un descripteur ouvert vers le watchdog !
+
+Nous avons probablement affaire à un problème classique d’héritage des descripteurs de fichiers sous Linux.
+
+Lorsqu’un processus crée un processus enfant avec `fork()`, celui-ci hérite de ses descripteurs ouverts. Lors d’un appel à `exec()`, ces descripteurs restent également ouverts, sauf si leur attribut `FD_CLOEXEC` a été positionné.
+
+Dans notre cas, `dgiot` semble ouvrir le watchdog avant de lancer `telnetd`, sans empêcher la transmission de son descripteur.
+
+Le comportement observé devient alors beaucoup plus compréhensible :
+
+```text
+dgiot
+ │
+ ├── FD 3 : /dev/watchdog
+ │
+ └── lancement de telnetd
+          │
+          └── FD 3 : /dev/watchdog (hérité)
 ```
 
-La session telnet se coupe pendant le swap, ce qui est normal. Après reconnexion, le processus patché est bien actif :
+Lorsque je tue `dgiot` depuis ma session Telnet, le serveur Telnet reste vivant et conserve ce descripteur.
 
-2072 root      258m S    /mnt/dgiot_nocloud.bin
-2083 root      1512 S    telnetd
+Le nouveau `dgiot` ne peut donc pas ouvrir correctement le périphérique. Son thread chargé d’alimenter le watchdog échoue, le compteur expire et la caméra redémarre.
 
-L’objectif final est que telnetd ne garde plus /dev/watchdog, et que seul dgiot_nocloud.bin le possède.
+Le problème n’est donc pas nécessairement lié à la modification du binaire, mais à la manière dont je remplace l’application en cours d’exécution.
 
-## 7.9 Validation fonctionnelle
+## Stabiliser les essais en runtime
 
-Après le swap propre, le binaire patché démarre correctement. Les threads internes attendus apparaissent :
+Il faut désormais remplacer `dgiot` sans laisser de processus conserver le descripteur du watchdog.
 
+Je prépare pour cela un script de remplacement exécuté en arrière-plan, indépendant de la session Telnet.
+
+Son rôle est de fermer les descripteurs hérités, d’arrêter les anciens processus `dgiot` et `telnetd`, de lancer le binaire modifié, puis de rétablir l’accès Telnet.
+
+La connexion se coupe temporairement pendant l’opération, ce qui est normal puisque le serveur Telnet lui-même est arrêté.
+
+Après reconnexion, je retrouve les processus suivants :
+
+```text
+2072 root  258m S  /mnt/dgiot_nocloud.bin
+2083 root 1512  S  telnetd
+```
+
+Les threads internes de l’application sont également présents :
+
+```text
 Main
 FeedDog
 TimerManager
 AudioManager
 Pooled
 AudioPrompt
+```
 
-La caméra relance ses services vidéo/audio, récupère son IP en DHCP, et le RTSP local reste disponible :
+Le thread `FeedDog`, chargé de maintenir le watchdog, fait toujours partie de l’application.
 
+La caméra récupère son adresse IP en DHCP, initialise ses services audio et vidéo, et les deux flux RTSP restent accessibles :
+
+```text
 rtsp://192.168.1.12:8554/main
 rtsp://192.168.1.12:8554/sub
+```
 
-Ce point est important : le patch par chaîne et le remplacement runtime ne cassent pas le fonctionnement local de la caméra.
+Nous disposons enfin d’une méthode permettant de tester des versions modifiées de `dgiot` sur le matériel réel, sans devoir reconstruire et flasher le firmware à chaque essai.
 
-## 7.10 Bilan de cette étape
+Cela change assez radicalement la manière dont nous pouvons mener l’investigation.
 
-Cette étape établit plusieurs résultats utiles :
+Jusqu’ici, les modifications reposaient essentiellement sur des chaînes de caractères et des hypothèses concernant leur utilisation. Nous allons maintenant pouvoir intervenir directement sur les fonctions du programme, observer les conséquences de chaque modification et revenir au binaire original par un simple redémarrage.
 
-- dgiot peut être patché par remplacement de chaîne sans casser immédiatement le binaire ;
-- /etc/conf/x est un hook viable pour appeler un script persistant ;
-- le blocage cloud peut être appliqué depuis la caméra en runtime ;
-- le RTSP local reste fonctionnel ;
-- le reboot observé pendant les premiers swaps vient du watchdog et de l’héritage de FD, pas nécessairement du patch ;
-- aucune modification persistante dangereuse n’a encore été faite sur le rootfs.
+Il reste toutefois à résoudre le problème initial : les communications cloud de la caméra.
 
-La suite logique, si l’on veut rendre ce comportement permanent, serait de travailler hors caméra sur le firmware extrait : extraire le SquashFS, remplacer proprement /usr/bin/dgiot, reconstruire l’image, puis vérifier soigneusement tailles, offsets et mécanismes de boot avant tout flash.
+Plutôt que de continuer à remplacer des noms de domaine, nous allons chercher à identifier précisément les fonctions responsables de l’initialisation des services distants, et déterminer lesquelles peuvent être neutralisées sans perturber le RTSP ni le watchdog.
 
 # 8. Cartographie applicative : RTSP, TUTK et chemin Tuya réel
 
