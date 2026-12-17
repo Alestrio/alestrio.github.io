@@ -986,77 +986,76 @@ Il reste toutefois à résoudre le problème initial : les communications cloud 
 
 Plutôt que de continuer à remplacer des noms de domaine, nous allons chercher à identifier précisément les fonctions responsables de l’initialisation des services distants, et déterminer lesquelles peuvent être neutralisées sans perturber le RTSP ni le watchdog.
 
-# 8. Cartographie applicative : RTSP, TUTK et chemin Tuya réel
+# Reverse engineering de dgiot : à la recherche des fonctions cloud
 
-## 8.1 Objectif
+Nous disposons désormais d’une copie du firmware, d’un environnement d’analyse et d’une méthode permettant de tester des modifications binaires directement sur la caméra.
 
-Le patch de chaînes DNS a montré ses limites : le SDK Tuya possède ses propres mécanismes de cache, de résolution dynamique et de reconnexion. La suite de l’analyse consiste donc à rechercher des frontières fonctionnelles de plus haut niveau :
+Jusqu’ici, nous avons essentiellement travaillé sur les données contenues dans l’exécutable : commandes shell, noms de domaine et adresses réseau. Cette fois, nous allons nous intéresser au code lui-même.
 
-- initialisation du P2P TUTK/IOTC ;
-- initialisation du SDK Tuya ;
-- MQTT et découverte cloud ;
-- P2P/WebRTC Tuya ;
-- stockage cloud ;
-- RTSP local, qui doit rester intact ;
-- watchdog, qui doit continuer à être alimenté.
+L’objectif est de comprendre comment `dgiot` initialise ses différentes fonctionnalités, afin d’identifier les frontières entre le fonctionnement local de la caméra et ses dépendances cloud.
 
-Avant de modifier le code ARM, il faut établir la disposition mémoire du binaire et reconstruire sa chaîne d’initialisation.
+## Quelques caractéristiques du binaire
 
-## 8.2 Préparation des chemins d’analyse
-
-Les commandes suivantes sont exécutées depuis la racine du projet :
+Avant de commencer le désassemblage, je récupère les informations structurelles de l’exécutable ELF :
 
 ```sh
 BIN="dump/_mtd4_rootfs.bin.extracted/squashfs-root/usr/bin/dgiot"
-OUT="dump/analysis"
-mkdir -p "$OUT/functions"
-```
 
-BIN désigne le binaire extrait du SquashFS. OUT regroupe les résultats afin de conserver une analyse reproductible.
-
-## 8.3 Identification et empreinte du binaire
-
-```sh
 file "$BIN"
-sha256sum "$BIN" > "$OUT/dgiot.sha256.txt"
-readelf -hW "$BIN" > "$OUT/dgiot.elf-header.txt"
-readelf -SW "$BIN" > "$OUT/dgiot.sections.txt"
-readelf -lW "$BIN" > "$OUT/dgiot.segments.txt"
+sha256sum "$BIN"
+readelf -hW "$BIN"
+readelf -SW "$BIN"
+readelf -lW "$BIN"
 ```
 
-Résultats importants :
+Les informations obtenues sont particulièrement intéressantes :
 
-- ELF 32 bits little-endian pour ARM EABI5 ;
-- exécutable dynamiquement lié ;
-- interpréteur /lib/ld-uClibc.so.0 ;
-- symboles non supprimés ;
-- exécutable de type EXEC, donc non-PIE ;
-- point d’entrée ELF : 0x00023ADC ;
-- fonction main : 0x00022CDC.
+| Propriété | Valeur |
+|---|---|
+| Format | ELF 32 bits |
+| Architecture | ARM EABI5 |
+| Endianness | Little-endian |
+| Liaison | Dynamique |
+| Interpréteur | `/lib/ld-uClibc.so.0` |
+| Symboles | Non supprimés |
+| Type ELF | EXEC (non-PIE) |
+| Point d’entrée | `0x00023ADC` |
+| Fonction `main()` | `0x00022CDC` |
 
-Le caractère non-PIE est particulièrement utile : les adresses observées dans la table des symboles correspondent directement à celles du désassemblage.
+Le caractère **non-PIE** (*Position Independent Executable*) du binaire est intéressant pour la suite : le code principal est prévu pour être chargé à des adresses virtuelles fixes. Les adresses de fonctions obtenues lors du désassemblage peuvent donc être utilisées directement pour naviguer dans l’exécutable.
 
-## 8.4 Extraction et démangling des symboles
+Il faudra néanmoins distinguer les adresses virtuelles des offsets physiques dans le fichier lorsque nous commencerons à modifier les instructions.
+
+Les principales zones mémoire de l’exécutable sont les suivantes :
+
+| Section | Adresse virtuelle | Contenu |
+|---|---|---|
+| `.text` | `0x0001A640` | Instructions exécutables |
+| `.rodata` | `0x003AA260` | Constantes et chaînes |
+| `.data` | `0x00554DC0` | Variables globales initialisées |
+| `.bss` | `0x005A3580` | Variables initialisées à zéro |
+
+Nos précédents patchs de chaînes intervenaient essentiellement sur les données constantes du programme. Nous allons maintenant nous concentrer sur la section `.text`.
+
+## Retrouver les fonctions sans disposer du code source
+
+Comme nous l’avons vu précédemment, `dgiot` conserve ses symboles. Nous pouvons donc obtenir une liste des fonctions et de leurs adresses avec `nm` :
 
 ```sh
-nm -n "$BIN" > "$OUT/dgiot.nm.txt"
-nm -n -C "$BIN" > "$OUT/dgiot.nm.demangled.txt"
+nm -n -C "$BIN" > dgiot.symbols.txt
 ```
 
-L’option -n trie les symboles par adresse. L’option -C transforme les noms C++ encodés, par exemple _Z7initP2pv, en noms lisibles comme initP2p().
+L’option `-C` permet de démangler les noms des symboles C++.
 
-Un premier index des fonctions d’initialisation a ensuite été produit :
+En effet, le compilateur encode certaines informations dans les noms des fonctions, notamment leur classe et leur signature. Par exemple :
 
-```sh
-grep -Ei \\
-'(^| )(main|initP2p|initp2pServer|rtspThread|CTuya|tuya.*init|ipc.*init|mqtt|cloud.storage|direct.connect|watchdog|wdt)' \\
-"$OUT/dgiot.nm.demangled.txt" \\
-> "$OUT/dgiot.init-candidates.txt"
+```text
+_Z7initP2pv → initP2p()
 ```
 
-Quelques symboles structurants :
+En filtrant les symboles associés au réseau, au SDK Tuya, au RTSP et au watchdog, on retrouve rapidement plusieurs fonctions intéressantes :
 
-```sh
+```text
 00022cdc T main
 00035084 T CTuya::ThreadProc()
 00035f70 T CTuya::init()
@@ -1074,55 +1073,39 @@ Quelques symboles structurants :
 001c9a10 T mqtt_client_start
 ```
 
-## 8.5 Désassemblage ARM
+Rien qu’avec les noms de fonctions, nous commençons à distinguer plusieurs composants applicatifs.
+
+Pour comprendre leurs interactions, je génère ensuite un désassemblage complet :
 
 ```sh
-arm-linux-gnueabi-objdump -d -C "$BIN" > "$OUT/dgiot.disasm"
-arm-linux-gnueabi-objdump -dr -C "$BIN" > "$OUT/dgiot.disasm.relocs"
-readelf -rW "$BIN" > "$OUT/dgiot.relocations.txt"
-arm-linux-gnueabi-objdump -R "$BIN" > "$OUT/dgiot.dynamic-relocations.txt"
+arm-linux-gnueabi-objdump -d -C "$BIN" > dgiot.disasm
 ```
 
-Les relocations et la PLT permettent de reconnaître les appels vers les bibliothèques dynamiques, notamment libIOTCAPIs.so et libAVAPIs.so.
+Le fichier obtenu contient les instructions ARM, leurs adresses et, lorsque les symboles le permettent, les noms des fonctions appelées.
 
-## 8.6 Extraction des fonctions P2P et RTSP
+Il devient alors possible de reconstruire progressivement des graphes d’appels, en recherchant les instructions de branchement vers les fonctions qui nous intéressent.
 
-Les fonctions ont été isolées dans des fichiers plus courts :
+## Première piste : la pile P2P TUTK/IOTC
+
+Lors de l’extraction du firmware, nous avions identifié deux bibliothèques liées aux communications P2P :
+
+```text
+libIOTCAPIs.so
+libAVAPIs.so
+```
+
+Plusieurs symboles de `dgiot` semblent directement associés à ces bibliothèques, notamment `initP2p()` et `initp2pServer()`.
+
+Je commence donc par examiner leurs instructions et leurs appelants.
 
 ```sh
-arm-linux-gnueabi-objdump -d \\
-  --disassemble=_Z7initP2pv \\
-  "$BIN" \\
-  > "$OUT/functions/initP2p.asm"
+arm-linux-gnueabi-objdump -d \
+    --disassemble=_Z7initP2pv "$BIN"
 ```
 
-```sh
-arm-linux-gnueabi-objdump -d \\
-  --disassemble=_Z13initp2pServerv \\
-  "$BIN" \\
-  > "$OUT/functions/initp2pServer.asm"
-```
+En remontant progressivement la chaîne d’appels, on obtient l’organisation suivante :
 
-```sh
-arm-linux-gnueabi-objdump -d \\
-  --disassemble=_ZL10rtspThreadPv \\
-  "$BIN" \\
-  > "$OUT/functions/rtspThread.asm"
-```
-
-Pour retrouver leurs appelants :
-
-```sh
-grep -n -B 12 -A 16 \\
-  -E 'blx?[[:space:]].*<(initP2p|initp2pServer|rtspThread)' \\
-  "$OUT/dgiot.disasm" \\
-  > "$OUT/dgiot.init-callsites.txt"
-```
-
-## 8.7 Chaîne P2P TUTK/IOTC reconstruite
-
-Le désassemblage établit la chaîne suivante :
-
+```text
 CTutk::ThreadProc()
   └── initp2pServer()
         ├── initConfig()
@@ -1134,178 +1117,74 @@ CTutk::ThreadProc()
               ├── IOTC_Get_Version()
               ├── IOTC_Get_Login_Info_ByCallBackFn()
               └── avInitialize(12)
-
-initP2p() retourne 1 en cas de succès et 0 en cas d’échec. initp2pServer() retourne -1 si initConfig() échoue ; sinon, il effectue un tail-call vers initP2p().
-
-La recherche de tous les appels IOTC a été réalisée avec :
-
-```sh
-grep -n -B 8 -A 12 \\
-  -E 'blx?[[:space:]].*<(IOTC_|avInitialize|avDeInitialize)' \\
-  "$OUT/dgiot.disasm" \\
-  > "$OUT/dgiot.iotc-callsites.txt"
 ```
 
-Elle révèle également :
+Cette partie de l’application est relativement explicite.
 
-- thread_Login() appelle IOTC_Device_Login() et recommence après 30 secondes en cas d’échec ;
-- CTutk::ThreadProc() entre dans une boucle IOTC_Listen() ;
-- jusqu’à quatre sessions semblent être gérées ;
-- thread_ForAVServerStart() utilise IOTC_Session_Check(), IOTC_Session_Channel_ON/OFF() et les fonctions AV ;
-- les sessions P2P consomment les flux audio/vidéo produits localement.
+Elle initialise les bibliothèques IOTC et AV, configure le nombre maximal de sessions et prépare les mécanismes de communication avec les clients distants.
 
-Une conséquence importante apparaît : neutraliser uniquement initP2p() sans interrompre le reste de CTutk::ThreadProc() serait risqué. La fonction appelante poursuit immédiatement la création de threads et la boucle IOTC_Listen() sans tester clairement le résultat de initp2pServer().
+D’autres fonctions viennent compléter cette chaîne :
 
-La frontière de patch la plus prometteuse est donc probablement le lancement de CTutk::ThreadProc() lui-même, ou son appelant, plutôt qu’un faux succès retourné par initP2p().
+| Fonction | Comportement observé |
+|---|---|
+| `IOTC_Device_Login()` | Connexion au service IOTC |
+| `IOTC_Listen()` | Attente de sessions |
+| `IOTC_Session_Check()` | Vérification des sessions |
+| `IOTC_Session_Channel_ON/OFF()` | Gestion des canaux |
 
-## 8.8 RTSP local séparé de la pile IOTC
+Un thread dédié, `thread_Login()`, tente notamment de se reconnecter après 30 secondes en cas d’échec.
 
-Le chemin RTSP observé est :
+À première vue, nous avons trouvé un ensemble fonctionnel intéressant à neutraliser.
 
-rtspThread()
-  └── VideoRTSPMan::Start()
+Il serait cependant imprudent de simplement modifier la valeur de retour de `initP2p()`. Son appelant poursuit la création des threads et la boucle d’écoute sans contrôle apparent suffisant du résultat de l’initialisation.
 
-rtsp_video_create()
-  ├── VideoRTSPMan::createNew()
-  └── VideoRTSPMan::Start()
+Il pourrait donc continuer à utiliser des structures ou des bibliothèques qui n’ont jamais été correctement initialisées.
 
-Le RTSP exploite les flux capturés et leurs buffers, mais ne dépend pas directement de IOTC_Initialize2() ou de IOTC_Listen(). Cela renforce l’hypothèse qu’il est possible de supprimer la pile TUTK tout en conservant /main et /sub.
+Mais avant même de réfléchir à un patch, une question plus fondamentale se pose :
 
-## 8.9 Deux piles P2P distinctes
+**Cette pile P2P est-elle réellement utilisée par notre caméra ?**
 
-L’analyse des symboles montre qu’il ne faut pas confondre :
+## Un même firmware pour plusieurs variantes de produits ?
 
-1. la pile historique TUTK/IOTC, liée à libIOTCAPIs.so et libAVAPIs.so ;
-2. la pile Tuya P2P/WebRTC intégrée dans dgiot, avec tuya_p2p_rtc_init, STUN, relay et signaling MQTT.
+La présence d’une fonction dans un exécutable ne signifie pas nécessairement qu’elle est appelée.
 
-Neutraliser TUTK ne suffira donc pas nécessairement à supprimer toutes les communications P2P.
+C’est particulièrement vrai dans l’industrie des systèmes embarqués, où un même logiciel peut être utilisé sur plusieurs variantes matérielles ou commerciales, avec des fonctionnalités sélectionnées par configuration.
 
-## 8.10 Organisation mémoire de la caméra
-
-Les informations runtime ont été collectées dans :
+Je remonte donc jusqu’à l’appelant de `CTutk::start()` :
 
 ```sh
-cat dump/sysinfo/proc_mtd.txt
-cat dump/sysinfo/proc_meminfo.txt
-cat dump/sysinfo/proc_cmdline.txt
-cat dump/sysinfo/mount.txt
-cat dump/sysinfo/df_h.txt
+grep -n -B 20 -A 30 \
+    -E 'bl.*<(CTutk::start|CTutk::instance)' \
+    dgiot.disasm
 ```
 
-La flash SPI de 8 MiB est découpée ainsi :
+Un appel significatif apparaît dans une fonction nommée `CSofia::start()` :
 
-| Partition | Offset flash | Taille | Rôle |
-| :---- | :---- | :---- | :---- |
-| mtd0 | 0x000000 | 256 KiB | bootstrap |
-| mtd1 | 0x040000 | 64 KiB | environnement U-Boot |
-| mtd2 | 0x050000 | 256 KiB | U-Boot |
-| mtd3 | 0x090000 | 1856 KiB | kernel uImage |
-| mtd4 | 0x260000 | 5440 KiB | rootfs SquashFS |
-| mtd5 | 0x7B0000 | 320 KiB | configuration JFFS2 |
-
-Le noyau reçoit mem=36M, tandis que /proc/meminfo expose environ 31 MiB utilisables et aucun swap.
-
-Le détail des segments virtuels de dgiot est notamment :
-
-| Zone ELF | Adresse virtuelle | Propriété |
-| :---- | :---- | :---- |
-| segment principal | 0x00010000 | lecture/exécution |
-| .text | 0x0001A640 | code ARM |
-| .rodata | 0x003AA260 | chaînes et constantes |
-| segment mutable | 0x00552630 | lecture/écriture |
-| .data | 0x00554DC0 | variables initialisées |
-| .bss | 0x005A3580 | variables globales initialisées à zéro |
-
-Quelques objets globaux utiles ont également une adresse stable :
-
-wdt_fd                    0x00599010
-CTuya::instance::_instance 0x005A38B8
-cloud_storage_ctl         0x00659E94
-
-## 8.11 État de l’enquête
-
-À cette étape :
-
-- le RTSP paraît architecturalement distinct du P2P TUTK ;
-- initP2p() est bien l’initialisation directe des bibliothèques IOTC/AV ;
-- patcher seulement son retour est probablement insuffisant ou dangereux ;
-- CTutk::ThreadProc() continue sans contrôler ce retour ;
-- la pile P2P/WebRTC Tuya devra être traitée séparément ;
-- les primitives réseau globales comme connect, send, recv, DNS ou TLS restent de mauvaises premières cibles ;
-- le watchdog est indépendant des sous-systèmes cloud, mais impose de conserver le thread d’alimentation et une gestion propre de son descripteur.
-
-La prochaine étape consiste à identifier précisément qui construit et démarre l’objet CTutk, puis à cartographier les appels qui activent MQTT, cloud storage et P2P/WebRTC depuis le SDK Tuya.
-
-## 8.12 Pourquoi cette vérification était nécessaire
-
-La présence des bibliothèques IOTC et des fonctions initP2p() ne prouve pas qu’elles sont exécutées sur tous les modèles utilisant ce binaire.
-
-dgiot semble être construit pour plusieurs variantes de produit. Il fallait donc retrouver l’appelant de CTutk::start() et déterminer si ce chemin est réellement celui de la caméra LSC/Tuya étudiée.
-
-## 8.13 Recherche des symboles et des appelants de CTutk
-
-Les symboles de la classe ont été recherchés avec :
-
-```sh
-grep -n -E 'CTutk::|<CTutk' \\
-  dump/analysis/dgiot.nm.demangled.txt \\
-  dump/analysis/dgiot.disasm
-```
-
-Les appels à son singleton et à son démarrage ont ensuite été isolés :
-
-```sh
-grep -n -B 20 -A 30 \\
-  -E 'bl.*<(CTutk::CTutk|CTutk::start|CTutk::init|CTutk::instance|CTutk::ThreadProc)' \\
-  dump/analysis/dgiot.disasm
-```
-
-Résultat :
-
-CTutk::instance()  0x0006BB80
-CTutk::init()      0x0006BBD0
-CTutk::start()     0x0006BBD8
-CTutk::ThreadProc  0x0006B944
-
-CTutk::start() ne fait qu’appeler CThread::CreateThread(). Son unique appelant significatif se trouve dans CSofia::start() :
-
-```sh
+```asm
 7aee4: bl  6bb80 <CTutk::instance()>
 7aee8: bl  6bbd8 <CTutk::start()>
 ```
 
-## 8.14 Désassemblage de l’orchestrateur CSofia::start()
+L’analyse de cette fonction révèle une bifurcation basée sur un paramètre contenu dans `ProductCof_g`, la structure de configuration rencontrée précédemment.
 
-La fonction a été extraite avec :
-
-```sh
-arm-linux-gnueabi-objdump -d -C \\
-  --start-address=0x7ac50 \\
-  --stop-address=0x7afa0 \\
-  "$BIN" \\
-  > dump/analysis/functions/csofia-start.asm/csofia-start.asm
-```
-
-Le début de la bifurcation est :
-
-```sh
-7ad18: ldr r2, [pc, ...]      ; ProductCof_g
-7ad1c: ldr r3, [r2, #16]     ; mode produit
+```asm
+7ad18: ldr r2, [pc, ...]
+7ad1c: ldr r3, [r2, #16]
 7ad20: cmp r3, #3
 7ad24: cmp r3, #2
 ```
 
-Trois chemins apparaissent :
+Plusieurs chemins d’initialisation apparaissent dans le désassemblage :
 
-| Mode | Chemin observé |
-| :---- | :---- |
-| 3 | mode PCBA / test usine |
-| 2 | configuration Wi-Fi spécifique puis CTutk::start() |
-| autre, avec indicateur Tuya actif | CTuya::init() puis CTuya::start() |
+| Mode produit | Chemin applicatif |
+|---|---|
+| Mode 3 | Tests usine / PCBA |
+| Mode 2 | Configuration Wi-Fi spécifique et démarrage de TUTK |
+| Autre mode, avec indicateur Tuya actif | Initialisation et démarrage du SDK Tuya |
 
-Le chemin Tuya contient :
+Dans cette dernière branche, on retrouve notamment :
 
-```sh
+```asm
 7ad78: bl  36084 <CTuya::instance()>
 7ad7c: bl  35f70 <CTuya::init()>
 ...
@@ -1313,115 +1192,213 @@ Le chemin Tuya contient :
 7ada4: bl  35f78 <CTuya::start()>
 ```
 
-Le chemin TUTK est donc une variante alternative du produit, et non une étape automatiquement exécutée après le SDK Tuya.
+L’organisation générale peut donc être représentée ainsi :
 
-## 8.15 Vérification de la configuration persistante
-
-Le contenu de l’archive /etc/conf a été examiné sans l’extraire :
-
-```sh
-tar tf dump/etc_conf.tar
+```text
+CSofia::start()
+       |
+       ├── Mode 3
+       |     └── Tests usine
+       |
+       ├── Mode 2
+       |     └── CTutk::start()
+       |           └── P2P TUTK / IOTC
+       |
+       └── Autre mode, Tuya actif
+             ├── CTuya::init()
+             └── CTuya::start()
+                   └── SDK Tuya
 ```
 
+La pile TUTK ne constitue donc pas nécessairement une dépendance active du SDK Tuya. Elle correspond à un chemin applicatif alternatif.
+
+Pour déterminer lequel est utilisé sur ma caméra, je compare cette analyse avec la configuration persistante et les observations réalisées en fonctionnement.
+
+Les logs montrent l’initialisation du SDK Tuya, les communications MQTT, les mécanismes de résolution propres à Tuya et l’activité de `CTuya::ThreadProc()`.
+
+Tout converge vers le même résultat : **la branche active est celle du SDK Tuya, tandis que la pile TUTK/IOTC historique est vraisemblablement inactive dans cette configuration.**
+
+Cette première piste nous aura donc permis de comprendre une partie de l’architecture, mais elle ne constitue probablement pas la bonne cible pour notre modification.
+
+Elle illustre surtout une limite de l’analyse statique : retrouver une fonctionnalité dans un binaire ne suffit pas à démontrer son utilisation réelle.
+
+## Où se trouve le serveur RTSP ?
+
+Avant de modifier le SDK Tuya, il faut s’assurer que nous ne risquons pas de supprimer les fonctionnalités locales avec lui.
+
+Je recherche donc les fonctions liées à l’initialisation du serveur RTSP :
+
 ```sh
-tar xOf dump/etc_conf.tar etc/conf/product.cof
+grep -n -B 24 -A 30 \
+    -E 'bl.*<(COnvif::Start|StartRtspPthread)' \
+    dgiot.disasm
 ```
 
-Le fichier sauvegardé contient les paramètres matériels et la section :
+Plusieurs appels apparaissent dans la fonction `COnvif::Start()` :
 
-```sh
-[DEFAULT_SETTING]
-language=0
-```
-
-Il ne contient pas les paramètres STATION, stationssid ou stationpwd associés au chemin spécifique aperçu dans le binaire.
-
-Surtout, les observations runtime montrent sans ambiguïté :
-
-- initialisation du SDK Tuya ;
-- connexion MQTT sur le port 8883 ;
-- logs du résolveur et du cloud Tuya ;
-- exécution de CTuya::ThreadProc().
-
-Conclusion : sur cette caméra, le chemin actif est CTuya. La pile TUTK/IOTC historique est présente et liée au binaire, mais elle est vraisemblablement inactive dans la configuration courante.
-
-Cette conclusion change la priorité des patchs :
-
-- initP2p() et initp2pServer() ne sont plus les premières cibles ;
-- les fonctions P2P/WebRTC du SDK Tuya deviennent prioritaires ;
-- supprimer les bibliothèques IOTC du rootfs serait inutile et risqué à ce stade.
-
-## 8.16 Séparation confirmée du RTSP local
-
-La recherche de l’appelant de StartRtspPthread() donne :
-
-COnvif::Start()
-  ├── StartRtspPthread()
-  ├── StartOnvifPthread()
-  └── motor_ctrl()
-
-Commandes utilisées :
-
-```sh
-grep -n -B 24 -A 30 \\
-  -E 'bl.*<(COnvif::Start|StartRtspPthread)' \\
-  dump/analysis/dgiot.disasm
-```
-
-Extrait :
-
-```sh
+```asm
 798e4: bl 7960c <StartRtspPthread()>
 798f8: bl b0fc8 <StartOnvifPthread>
 ```
 
-COnvif est construit depuis CTuya::ThreadProc(), mais le serveur RTSP lui-même est une branche locale distincte des fonctions de transfert P2P Tuya.
+Le graphe d’appels correspondant est le suivant :
 
-Cette nuance est importante : il ne faut pas supprimer brutalement tout CTuya::ThreadProc(), car ce thread participe aussi au lancement et au suivi de fonctions locales.
-
-## 8.17 Chaîne réelle d’initialisation du SDK Tuya
-
-La fonction principale du SDK a été extraite dans un fichier dédié :
-
-```sh
-arm-linux-gnueabi-objdump -d -C \\
-  --start-address=0x44da4 \\
-  --stop-address=0x45324 \\
-  "$BIN" \\
-  > dump/analysis/functions/tuay_sdk_start.asm
+```text
+COnvif::Start()
+  ├── StartRtspPthread()
+  ├── StartOnvifPthread()
+  └── motor_ctrl()
 ```
 
-La séquence observée est :
+Plus loin, on retrouve également les fonctions de gestion du serveur vidéo :
 
-CTuya::ThreadProc()
-  └── tuay_sdk_start()
-        ├── IPC_APP_Init_SDK()
-        │     ├── tuya_ipc_init_sdk()
-        │     └── tuya_ipc_start_sdk()
-        ├── attente de tuya_ipc_get_register_status() == 2
-        ├── création des flux applicatifs
-        ├── TUYA_APP_Enable_P2PTransfer()
-        ├── IPC_APP_upload_all_status()
-        ├── TUYA_APP_Enable_CloudStorage()
-        ├── TUYA_APP_Enable_AI_Detect()
-        └── tuya_ipc_upload_skills()
+```text
+rtspThread()
+  └── VideoRTSPMan::Start()
 
-Deux appels de haut niveau sont maintenant identifiés :
+rtsp_video_create()
+  ├── VideoRTSPMan::createNew()
+  └── VideoRTSPMan::Start()
+```
+
+Le serveur RTSP dispose donc de son propre chemin d’initialisation, distinct des fonctions IOTC et des mécanismes de transfert vidéo P2P.
+
+Cela ne signifie pas pour autant que nous pouvons supprimer l’ensemble du thread `CTuya::ThreadProc()`.
+
+En remontant les appels, on constate que celui-ci participe également au lancement et au suivi de certaines fonctionnalités locales, notamment à travers l’objet `COnvif`.
+
+Nous retrouvons finalement une version plus précise du problème rencontré au début de l’investigation : les fonctionnalités cloud et locales sont regroupées dans la même application, mais elles ne sont pas totalement confondues.
+
+Il faut intervenir suffisamment bas dans la chaîne d’initialisation pour ne supprimer que les fonctionnalités recherchées.
+
+## Remonter jusqu’au véritable SDK Tuya
+
+Puisque la pile TUTK semble inactive sur notre modèle, je recentre l’analyse sur `CTuya::ThreadProc()`.
+
+Cette fonction fait notamment appel à une fonction nommée `tuay_sdk_start()` — avec cette petite faute de frappe directement présente dans le symbole original.
+
+J’en extrais le désassemblage :
 
 ```sh
+arm-linux-gnueabi-objdump -d -C \
+    --start-address=0x44da4 \
+    --stop-address=0x45324 \
+    "$BIN"
+```
+
+La fonction est particulièrement intéressante, car elle orchestre l’initialisation de plusieurs composants du SDK.
+
+Après analyse, on peut reconstruire la séquence suivante :
+
+```text
+CTuya::ThreadProc()
+  └── tuay_sdk_start()
+        |
+        ├── IPC_APP_Init_SDK()
+        |     ├── tuya_ipc_init_sdk()
+        |     └── tuya_ipc_start_sdk()
+        |
+        ├── Attente de l'enregistrement
+        |     auprès du service Tuya
+        |
+        ├── Création des flux applicatifs
+        |
+        ├── TUYA_APP_Enable_P2PTransfer()
+        |
+        ├── IPC_APP_upload_all_status()
+        |
+        ├── TUYA_APP_Enable_CloudStorage()
+        |
+        ├── TUYA_APP_Enable_AI_Detect()
+        |
+        └── tuya_ipc_upload_skills()
+```
+
+Nous commençons enfin à disposer de frontières fonctionnelles suffisamment explicites.
+
+Deux fonctions attirent particulièrement mon attention.
+
+### Le transfert vidéo P2P
+
+```asm
 452ac: bl 41c60 <TUYA_APP_Enable_P2PTransfer>
+```
+
+Cette fonction construit notamment une structure de callbacks, avant d’initialiser les mécanismes de transfert du SDK :
+
+```text
+TUYA_APP_Enable_P2PTransfer()
+  └── tuya_ipc_tranfser_init()
+        └── __p2p_v3_login_init()
+              └── tuya_p2p_rtc_init()
+```
+
+Cette chaîne correspond à la pile P2P propre à Tuya, distincte de celle de TUTK étudiée précédemment.
+
+### Le stockage cloud
+
+```asm
 452d4: bl 3924c <TUYA_APP_Enable_CloudStorage>
 ```
 
-Le premier construit une structure de callbacks puis appelle :
+Cette seconde fonction appelle directement :
 
-tuya_ipc_tranfser_init()
-  └── __p2p_v3_login_init()
-        └── tuya_p2p_rtc_init()
+```text
+TUYA_APP_Enable_CloudStorage()
+  └── tuya_ipc_cloud_storage_init()
+```
 
-Le second appelle directement :
+Contrairement aux primitives réseau génériques comme `connect()`, `send()` ou `recv()`, ces deux fonctions semblent associées à des responsabilités relativement bien délimitées.
 
-tuya_ipc_cloud_storage_init()
+Elles constituent donc des candidates beaucoup plus intéressantes pour nos prochains essais.
+
+## Pourquoi ne pas supprimer directement MQTT ?
+
+Si notre objectif est de rendre la caméra indépendante du cloud, il pourrait sembler logique de commencer par désactiver la connexion MQTT.
+
+Cependant, le désassemblage révèle une dépendance importante dans la séquence de démarrage.
+
+Après l’initialisation du SDK, l’application attend que son statut d’enregistrement atteigne la valeur `2` :
+
+```asm
+451d4: bl  tuya_ipc_get_register_status
+451d8: cmp r0, #2
+451dc: bne 451cc
+```
+
+En pseudo-code, cela correspond à une logique de ce type :
+
+```c
+while (tuya_ipc_get_register_status() != 2) {
+    // Attente de l'enregistrement
+}
+```
+
+Si nous supprimons prématurément les mécanismes de communication avec le cloud, nous risquons donc de bloquer la séquence d’initialisation avant même d’atteindre les fonctions suivantes.
+
+Le problème n’est plus uniquement réseau : il concerne désormais la machine d’états interne de l’application.
+
+Nous allons donc procéder progressivement.
+
+Dans un premier temps, je souhaite conserver le fonctionnement du cœur du SDK Tuya, tout en cherchant à supprimer les modules optionnels responsables du transfert P2P et du stockage cloud.
+
+| Fonctionnalité | Objectif du prochain essai |
+|---|---|
+| RTSP local | Conserver |
+| ONVIF | Conserver |
+| Watchdog | Conserver |
+| Acquisition audio/vidéo | Conserver |
+| MQTT et enregistrement Tuya | Conserver temporairement |
+| Transfert P2P Tuya | Neutraliser |
+| Stockage cloud | Neutraliser |
+
+Il ne s’agira donc pas encore d’une caméra entièrement indépendante du cloud, mais d’une première étape permettant de vérifier expérimentalement l’indépendance de ces différents composants.
+
+Pour la première fois depuis le début de l’investigation, nous ne cherchons plus à empêcher l’application de communiquer en modifiant son environnement réseau.
+
+Nous cherchons à faire en sorte qu’elle n’initialise tout simplement plus certaines fonctionnalités.
+
+Il est temps de modifier nos premières instructions ARM.
 
 # 9. Stratégie de patch suivante
 
