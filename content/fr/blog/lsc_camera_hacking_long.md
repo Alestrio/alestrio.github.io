@@ -281,171 +281,118 @@ Le dernier point nous amène à un problème typique du Linux embarqué : le sys
 
 C’est à partir de cette question que l’investigation va progressivement basculer du réseau vers le reverse engineering de `dgiot`.
 
+# Les limites du système embarqué : premiers pas dans le reverse engineering
 
+Nous disposons maintenant d’un script capable de bloquer une destination distante depuis la caméra. Reste à trouver un moyen de l’exécuter automatiquement au démarrage.
 
-# 5. Contraintes, fausses pistes et premiers enseignements
+Sur un système Linux classique, cela ne poserait pas beaucoup de difficultés. Sur notre caméra, les choses sont un peu différentes.
 
-## 5.1 Analyse des systèmes de fichiers
+## Un système de fichiers en lecture seule
 
-Commande :
+Commençons par regarder l’organisation du stockage :
 
 ```sh
 df -h
 ```
 
-Sortie observée :
-
-```sh
+```text
 /dev/root        5.1M  5.1M      0 100% /
-/dev/mtdblock5  10.0M 7.6M   2.4M 76% /etc/conf
-/dev/mmcblk0p1 236.3G 713.8M 235.6G 0% /mnt
+/dev/mtdblock5  10.0M  7.6M   2.4M  76% /etc/conf
+/dev/mmcblk0p1 236.3G 713.8M 235.6G   0% /mnt
 ```
 
-Interprétation :
+Trois espaces de stockage nous intéressent :
 
-/ est plein et en lecture seule ;
+| Point de montage | Rôle | Lecture/écriture |
+|---|---|---|
+| `/` | Système racine SquashFS | Lecture seule |
+| `/etc/conf` | Configuration persistante JFFS2 | Oui |
+| `/mnt` | Carte SD | Oui |
 
-/etc/conf est une partition JFFS2 persistante et modifiable ;
+Le SquashFS est un système de fichiers compressé conçu pour être utilisé en lecture seule. Il est particulièrement adapté aux systèmes embarqués disposant de peu d’espace de stockage.
 
-/mnt correspond à la carte SD, même si la taille affichée est incohérente ;
+Le problème n’est donc pas réellement que la partition racine affiche un taux d’occupation de 100 %, mais qu’elle est structurellement non modifiable.
 
-les scripts init système ne sont pas modifiables directement.
+Même avec les droits root, nous ne pouvons pas simplement y ajouter un fichier.
 
-## 5.2 Tentative de modification de rcS
+## Comprendre la séquence de démarrage
 
-Script de boot :
+Je commence par examiner le contenu de `/etc/init.d/rcS`, le script d’initialisation principal du système.
 
-```sh
-cat /etc/init.d/rcS
-```
-
-Contenu important :
-
-#!/bin/sh
-
-/bin/mount -t proc proc /proc
-/bin/mount -t sysfs none /sys
-/bin/mount -t ramfs ramfs /var
-
-```sh
-mkdir /var/run
-mkdir /var/nm
-mkdir /var/tmp
-mkdir /var/lib
-mkdir /var/lib/misc
-```
+Celui-ci monte les systèmes de fichiers nécessaires, initialise plusieurs répertoires temporaires, puis exécute les scripts présents dans `/etc/init.d/` :
 
 ```sh
 for initscript in /etc/init.d/S[0-9][0-9]*
 do
-    if [ -x $initscript ] ;
-    then
+    if [ -x $initscript ]; then
         echo "[RCS]: $initscript"
         $initscript
     fi
 done
 ```
 
-```sh
-echo dev,GPIO61,0,0 > /proc/driver/pinctrl
-echo mux,GPIO61,GPIO61,0 > /proc/driver/pinctrl
-```
+On retrouve notamment les fichiers suivants :
 
-```sh
-read -t 1 -n 1 char
-if [ "$char" == "n" ];then
-        /usr/init/app_init.sh 0 &
-else
-        /usr/init/app_init.sh 1 &
-fi
-```
-
-Tentative :
-
-```sh
-cat >> /etc/init.d/rcS <<'EOF'
-
-# Custom: blackhole Tuya cloud route
-(
-    sleep 60
-    /bin/sh /etc/conf/block_tuya_cloud.sh
-) &
-EOF
-```
-
-Résultat :
-
--sh: can't create /etc/init.d/rcS: Read-only file system
-
-Conclusion :
-
-impossible d’ajouter directement un hook dans rcS;
-
-impossible aussi de créer un /etc/init.d/S99custom tant que /etc/init.d est en lecture seule.
-
-## 5.3 Init scripts existants
-
-Fichiers observés :
-
+```text
 /etc/init.d/S01udev
 /etc/init.d/S02init_rootfs
 /etc/init.d/S03network
 /etc/init.d/rcS
+```
 
-S02init_rootfs :
+Le script `S02init_rootfs` monte la partition de configuration persistante :
 
 ```sh
-#!/bin/sh
 mount -t jffs2 /dev/mtdblock5 /etc/conf
 ```
 
-S03network :
+Plus loin, `rcS` appelle `/usr/init/app_init.sh`, qui charge notamment les modules du noyau nécessaires au Wi-Fi, aux capteurs et au traitement vidéo, avant de démarrer les deux processus applicatifs :
 
 ```sh
-#!/bin/sh
-/sbin/ifconfig lo 127.0.0.1
-#ifconfig eth0 up
+cd /usr/bin
+./daemon &
+./dgiot &
 ```
 
-app_init.sh :
+La séquence de démarrage peut donc être résumée ainsi :
 
-#!/bin/sh
-
-```sh
-insmod /usr/modules/ssv6x5x.ko stacfgpath=/etc/ssv6x5x-wifi.cfg
+```text
+Démarrage du noyau Linux
+        |
+        v
+/etc/init.d/rcS
+        |
+        +-- S01udev
+        |
+        +-- S02init_rootfs
+        |      └── Montage de /etc/conf
+        |
+        +-- S03network
+        |
+        └── /usr/init/app_init.sh
+               |
+               +-- Chargement des modules
+               +-- daemon
+               └── dgiot
 ```
 
-# modules vidéo / capteur / média ...
+À première vue, `rcS` ou `app_init.sh` constitueraient des emplacements idéaux pour appeler notre script de blocage réseau.
 
-```sh
-if [ "$1" == "0" ];then
-        echo "stop"
-else
-        echo "start"
-        cd /usr/bin
-        ./daemon&
-        ./dgiot&
-fi
+Une tentative de modification de `rcS` confirme cependant la limitation précédente :
+
+```text
+-sh: can't create /etc/init.d/rcS: Read-only file system
 ```
 
-Conclusion :
+Impossible également d’ajouter un script `S99custom` dans `/etc/init.d/`.
 
-le point logique pour un hook serait app_init.sh ou rcS;
+Il va donc falloir trouver un mécanisme déjà présent dans le firmware permettant d’exécuter du code depuis une zone modifiable.
 
-mais ils sont dans le rootfs read-only ;
+## À la recherche d’un point d’accroche
 
-il faudrait modifier le firmware pour les changer proprement.
+Le contenu de `/etc/conf` fournit quelques pistes :
 
-## 5.4 Dossier suspect
-
-Observation :
-
-```sh
-ls -lah /etc/conf
-```
-
-Contenu :
-
+```text
 Config/
 custom/
 deviceinfo
@@ -454,113 +401,63 @@ product.cof
 product.cof-bk
 systemTime
 tuya/
+```
 
-Dossier suspect :
+Un chemin attire particulièrement mon attention :
 
+```text
 /etc/conf/custom/CustomConfig2
-
-## 5.5 Recherche dans les binaires
-
-```sh
-grep -a "/etc/conf" /usr/bin/dgiot
 ```
 
-Sorties trouvées :
+Le nom est intéressant. S’agirait-il d’un mécanisme de personnalisation prévu par le constructeur ?
+
+Pour savoir si `dgiot` utilise effectivement ce répertoire, je commence par rechercher les chaînes de caractères présentes dans son exécutable.
+
+Sur une copie du binaire, la commande `strings` permet d’extraire les chaînes imprimables sans avoir besoin du code source :
 
 ```sh
-/etc/conf/deviceinfo
-/etc/conf/deviceinfo-bk
-/etc/conf/tuya
-rm /etc/conf/tuya -rf
-touch /etc/conf/voice_prompt_flag
-touch /etc/conf/reboot.log
-/etc/conf/systemTime
-/etc/conf/Config
-rm /etc/conf/Config -rf
-/etc/conf/tuya/
-/etc/conf/custom/CustomConfig2
-/etc/conf/Config/Json
-/etc/conf/product.cof
-cp -a /etc/conf/product.cof /etc/conf/product.cof-bk
-...
+strings -a -tx bins/dgiot.bin | grep -Ei \
+'custom|product|/etc/conf|/mnt|/tmp|/bin/sh|\.sh|system|popen|exec|telnet|reboot'
 ```
 
-Interprétation :
+L’option `-tx` permet également d’obtenir leur position dans le fichier, ce qui nous sera utile par la suite.
 
-dgiot référence bien /etc/conf/custom/CustomConfig2;
+Parmi les résultats, on retrouve notamment :
 
-cela ne prouve pas qu’il exécute un script ;
-
-probablement un dossier de configuration Tuya ;
-
-il faut analyser le binaire dgiot hors caméra.
-
-## 5.6 Objectif
-
-Après avoir constaté que /etc/init.d/rcS et /usr/init/app_init.sh sont situés dans un rootfs en lecture seule, l’objectif était de trouver un point d’accroche déjà présent dans dgiot permettant d’exécuter automatiquement le script de blocage cloud :
-
-/etc/conf/block_tuya_cloud.sh
-
-L’objectif n’était pas de comprendre entièrement le binaire dgiot, mais de répondre à une question précise :
-
-Existe-t-il un hook contrôlable depuis /etc/conf, product.cof, CustomConfig2 ou la carte SD permettant de lancer une commande shell au boot ?
-
-## 5.7 Analyse des chaînes intéressantes
-
-Le binaire dgiot.bin a d’abord été analysé avec strings :
-
-```sh
-strings -a -tx bins/dgiot.bin | grep -Ei 'custom|CustomConfig2|product|/etc/conf|/mnt|/tmp|/bin/sh|\\.sh|system|popen|exec|telnet|reboot|route|ifconfig'
-```
-
-Résultats intéressants :
-
-```sh
+```text
 execvp
 popen
 execlp
 exec_cmd
 Exec Cmd:%s
-popen %s fails, errno : %d
 /etc/conf/custom/CustomConfig2
 /etc/conf/Config/Json
-mount /dev/mmcblk0p1 /mnt
 /mnt/product.cof
 /etc/conf/product.cof
-telnet
 telnetd &
 touch /tmp/no_voice_prompt_flag
-rm -rf /etc/conf/voice_prompt_flag
 ```
 
-Cela montre que dgiot contient bien des mécanismes d’exécution de commandes, notamment via execlp, popen ou une fonction interne exec_cmd.
+`dgiot` référence bien notre répertoire `CustomConfig2`, mais sa seule présence dans le binaire ne suffit pas à démontrer qu’il permet d’exécuter des scripts. Il pourrait simplement contenir des paramètres de configuration du SDK Tuya.
 
-## 5.8 Analyse de product.cof
+En revanche, la présence de fonctions comme `execlp`, `popen` et `exec_cmd`, associée à des commandes shell écrites en dur, ouvre une autre piste.
 
-Le fichier product.cof est confirmé comme un fichier INI lu depuis la carte SD.
+Nous savons d’ailleurs déjà que `dgiot` est capable de déclencher une commande à partir d’un paramètre de configuration : c’est ainsi que nous avons activé Telnet.
 
-Le mécanisme observé est le suivant :
+## Que peut-on réellement faire avec product.cof ?
 
-```sh
-mount /dev/mmcblk0p1 /mnt
-/mnt/product.cof
-/etc/conf/product.cof
-cp -a /etc/conf/product.cof /etc/conf/product.cof-bk
-umount -l /mnt
-```
+Pour rappel, nous avons obtenu notre accès root en plaçant le fichier suivant sur la carte SD :
 
-La clé connue :
-
-```sh
+```ini
 [DEFAULT_SETTING]
 telnet=1
 ```
 
-permet bien d’activer le serveur telnet.
+L’analyse du binaire permet de retrouver le mécanisme d’importation de ce fichier, depuis `/mnt/product.cof` vers `/etc/conf/product.cof`, ainsi que la gestion de sa copie de sauvegarde.
 
-Une recherche autour de la chaîne telnet montre les clés lues par product.cof :
+Plusieurs autres paramètres apparaissent dans le binaire :
 
-```sh
+```text
 DEFAULT_SETTING
 telnet
 forceBurnLicense
@@ -571,230 +468,138 @@ aging_test
 AGING_SETTING
 ```
 
-L’analyse de GetProductCof() montre que les valeurs du fichier INI sont lues avec read_profile_string(), converties avec strtol(), puis stockées dans une structure _PRODUCT_COF.
+La fonction `GetProductCof()` utilise notamment `read_profile_string()` pour lire les paramètres du fichier INI. Certaines valeurs sont ensuite converties avec `strtol()` et stockées dans une structure interne nommée `_PRODUCT_COF`.
 
-Aucun chemin évident ne passe une valeur lue depuis product.cof à execlp, popen, system ou exec_cmd.
+En examinant le désassemblage de la fonction `main()`, on retrouve le test associé à l’activation de Telnet :
 
-Conclusion :
-
-product.cof est un hook de configuration, mais pas un hook d’exécution arbitraire.
-
-## 5.9 Fonctionnement de telnet=1
-
-Le désassemblage de main() montre que la clé telnet est testée directement dans la structure de configuration.
-
-Extrait significatif :
-
-```sh
+```asm
 2339c: ldrb r3, [r6, #90]   ; ProductCof_g.telnet
 233a0: cmp  r3, #1
 233a4: beq  234e4
 ```
 
-Si ProductCof_g.telnet == 1, dgiot lance ensuite :
+Ces trois instructions ARM correspondent au chargement de la valeur du paramètre, à sa comparaison avec `1`, puis à un branchement conditionnel.
 
-```sh
-telnetd &
-```
+En simplifiant le comportement observé, on obtient une logique équivalente à :
 
-via une séquence équivalente à :
-
-```sh
+```c
 if (ProductCof_g.telnet == 1) {
     execlp("sh", "sh", "-c", "telnetd &", NULL);
 }
 ```
 
-C’est une découverte importante : product.cof déclenche bien une commande shell, mais cette commande est hardcodée dans le binaire.
+Malheureusement, la commande exécutée est inscrite directement dans le binaire. Je n’ai pas identifié de chemin permettant de transmettre librement une commande shell depuis `product.cof`.
 
-Il n’est donc pas possible, à ce stade, d’écrire simplement :
+Le fichier constitue donc un point d’entrée pour la configuration de l’application, mais pas, d’après cette analyse, un mécanisme d’exécution arbitraire de commandes.
 
-```sh
-[DEFAULT_SETTING]
-cmd=/etc/conf/block_tuya_cloud.sh
-```
+Cependant, si la commande est écrite en dur dans le binaire, pourquoi ne pas modifier directement la chaîne de caractères correspondante ?
 
-## 5.10 Refus de patcher telnetd &
+## Modifier un binaire sans son code source
 
-Une première idée aurait été de patcher la chaîne :
+Une première possibilité serait de remplacer la chaîne `telnetd &` par une autre commande.
 
-```sh
-telnetd &
-```
+Je préfère écarter cette idée : Telnet constitue actuellement mon seul accès root pratique à la caméra. Autant éviter de supprimer moi-même mon accès de maintenance.
 
-en :
-
-```sh
-/etc/conf/x &
-```
-
-ou une commande équivalente.
-
-Cette option a été écartée volontairement, car telnetd est le seul accès root pratique à la caméra. Patcher cette chaîne aurait fait courir un risque de se couper l’accès de maintenance.
-
-## 5.11 Recherche d’une commande non critique à patcher
-
-Une autre commande hardcodée a été identifiée :
-
-```sh
-touch /tmp/no_voice_prompt_flag
-```
-
-Elle semble liée au comportement de voice prompt après reboot. Cette commande est beaucoup moins critique que telnetd.
-
-Chaînes observées :
+En poursuivant la recherche, je retrouve plusieurs commandes liées aux annonces vocales de la caméra :
 
 ```sh
 strings -a -tx bins/dgiot.bin | grep -E 'voice_prompt|no_voice'
 ```
 
-Résultat :
-
-```sh
+```text
 39cb2c touch /etc/conf/voice_prompt_flag
 3a6c00 /etc/conf/voice_prompt_flag
 3a6c50 touch /tmp/no_voice_prompt_flag
 3a6c70 rm -rf /etc/conf/voice_prompt_flag
 ```
 
-La chaîne ciblée est donc :
+La commande située à l’offset `0x3a6c50` semble être liée à la gestion des annonces vocales après redémarrage. Elle paraît moins critique que le lancement du serveur Telnet.
 
-0x3a6c50 touch /tmp/no_voice_prompt_flag
+L’idée est alors de détourner cette commande pour appeler un script intermédiaire situé dans `/etc/conf`.
 
-Elle a été remplacée par :
+Il s’agit ici de modifier uniquement les données contenues dans l’exécutable, sans toucher aux instructions ARM. En conservant la taille et la disposition du fichier, nous évitons de déplacer les différentes sections du binaire.
 
-```sh
-/etc/conf/x &
+Cette technique, relativement rudimentaire, pourrait également être utilisée pour modifier les destinations réseau inscrites en dur dans `dgiot`.
+
+Je décide donc d’explorer deux pistes en parallèle :
+
+- Modifier une commande shell existante pour appeler notre script de routage.
+- Remplacer directement certaines destinations cloud présentes dans le binaire.
+
+## Premier patch réseau : remplacer les destinations Tuya
+
+L’analyse des chaînes de caractères révèle plusieurs domaines associés aux services distants :
+
+| Chaîne identifiée | Rôle supposé |
+|---|---|
+| `h2-we.iot-dns.com` | Résolution et découverte |
+| `h2.iot-dns.com` | Résolution et découverte |
+| `https://a2.tuyaeu.com/d.json` | Configuration régionale |
+| `https://a2-weaz.tuyaeu.com/d.json` | Configuration régionale |
+| `m2.tuyaeu.com` | MQTT |
+| `m2-weaz.tuyaeu.com` | MQTT |
+
+Pourquoi ne pas remplacer ces destinations par l’adresse de loopback `127.0.0.1` ?
+
+Pour éviter de modifier la structure du fichier ELF, les chaînes de remplacement doivent être de taille inférieure ou égale aux chaînes originales. Les octets restants sont complétés par des octets nuls (`0x00`).
+
+Par exemple :
+
+```text
+Avant : m2.tuyaeu.com
+Après : 127.0.0.1\0\0\0\0
 ```
 
-Cette commande est suffisamment courte pour rentrer dans l’espace de la chaîne originale.
+Un script Python permet d’automatiser ces substitutions sur une copie de l’exécutable, nommée `dgiot_nocloud.bin`.
 
-## 5.12 Création d’un premier binaire dgiot_nocloud
+Les modifications obtenues sont les suivantes :
 
-Un premier patch non destructif a été appliqué au binaire dgiot.bin.
-
-```sh
-Le principe est simple : remplacer certaines chaînes cloud Tuya par 127.0.0.1, en conservant exactement la taille des chaînes grâce à un padding nul (\\0).
+```text
+0x3cab00  h2-we.iot-dns.com
+0x3cab14  h2.iot-dns.com
+0x3cbc78  https://a2.tuyaeu.com/d.json
+0x3cbcbc  https://a2-weaz.tuyaeu.com/d.json
+0x3e1634  m2.tuyaeu.com
+0x3e1644  m2-weaz.tuyaeu.com
 ```
 
-Les chaînes ciblées dans ce premier patch étaient :
+Une vérification avec `strings` permet de contrôler les substitutions avant de transférer le binaire modifié sur la carte SD.
 
-h2-we.iot-dns.com
-h2.iot-dns.com
-https://a2.tuyaeu.com/d.json
-https://a2-weaz.tuyaeu.com/d.json
-m2.tuyaeu.com
-m2-weaz.tuyaeu.com
-
-Script utilisé côté machine d’analyse :
-
-```sh
-cp bins/dgiot.bin bins/dgiot_nocloud.bin
-```
-
-```sh
-python3 - <<'PY'
-from pathlib import Path
-
-p = Path("bins/dgiot_nocloud.bin")
-data = bytearray(p.read_bytes())
-
-patches = [
-    # HTTP DNS Tuya
-    (b"h2-we.iot-dns.com", b"127.0.0.1"),
-    (b"h2.iot-dns.com",    b"127.0.0.1"),
-
-    # Bootstrap/config régionaux
-    (b"https://a2.tuyaeu.com/d.json",      b"https://127.0.0.1/d.json"),
-    (b"https://a2-weaz.tuyaeu.com/d.json", b"https://127.0.0.1/d.json"),
-
-    # MQTT EU direct
-    (b"m2.tuyaeu.com",      b"127.0.0.1"),
-    (b"m2-weaz.tuyaeu.com", b"127.0.0.1"),
-]
-
-for old, new in patches:
-    pos = data.find(old)
-    if pos < 0:
-        print(f"not found: {old!r}")
-        continue
-    if len(new) > len(old):
-        raise ValueError(f"replacement too long: {new!r} > {old!r}")
-
-    data[pos:pos+len(old)] = new + b"\\x00" * (len(old) - len(new))
-    print(f"patched {old.decode(errors='ignore')} at {hex(pos)} -> {new.decode(errors='ignore')}")
-
-p.write_bytes(data)
-PY
-```
-
-Vérification :
-
-```sh
-strings -a -tx bins/dgiot_nocloud.bin | grep -Ei 'iot-dns|a2\\.tuya|m2\\.tuya|127\\.0\\.0\\.1'
-```
-
-Résultat observé :
-
-patched h2-we.iot-dns.com at 0x3cab00 -> 127.0.0.1
-patched h2.iot-dns.com at 0x3cab14 -> 127.0.0.1
-patched https://a2.tuyaeu.com/d.json at 0x3cbc78 -> https://127.0.0.1/d.json
-patched https://a2-weaz.tuyaeu.com/d.json at 0x3cbcbc -> https://127.0.0.1/d.json
-patched m2.tuyaeu.com at 0x3e1634 -> 127.0.0.1
-patched m2-weaz.tuyaeu.com at 0x3e1644 -> 127.0.0.1
-
-Le binaire patché est ensuite copié sur la carte SD, montée dans la caméra sous /mnt.
-
-## 5.13 Premier test manuel : échec apparent à cause du watchdog
-
-Le premier test consistait à tuer dgiot, puis à lancer le binaire patché :
+Le premier essai consiste à arrêter l’application originale, puis à lancer sa version modifiée :
 
 ```sh
 killall dgiot && /mnt/dgiot_nocloud.bin
 ```
 
-Le binaire démarrait partiellement, mais affichait rapidement des erreurs liées au watchdog :
+Le programme démarre, mais des erreurs apparaissent rapidement :
 
+```text
 open watchdog dev fail
 err(wdt_keep_alive,22): Bad file descriptor
-
-La caméra finissait ensuite par crasher ou redémarrer.
-
-À ce stade, il aurait été dangereux de remplacer directement /usr/bin/dgiot dans le rootfs. Un tel remplacement aurait probablement provoqué une boucle de redémarrage, car le binaire patché lancé dans ces conditions ne parvenait pas à nourrir le watchdog.
-
-## 5.14 Échec du patch chaînes seul : le cloud reste accessible
-
-Malgré le patch des chaînes visibles, une vérification réseau montre encore des connexions sortantes :
-
-```sh
-netstat -tunp
 ```
 
-Résultat :
+La caméra finit par redémarrer.
 
-```sh
+Plus intéressant encore, pendant les essais, certaines connexions distantes restent visibles malgré les modifications :
+
+```text
 tcp 0 0 192.168.1.12:39072 3.124.225.12:8883 ESTABLISHED 2072/dgiot_nocloud.
 tcp 0 0 192.168.1.12:45529 63.177.1.197:1443 ESTABLISHED 2072/dgiot_nocloud.
 tcp 0 0 192.168.1.12:8554 192.168.1.11:64829 ESTABLISHED 2072/dgiot_nocloud.
 ```
 
-Interprétation :
+Le flux RTSP local apparaît toujours, mais les communications distantes également.
 
-```sh
-192.168.1.12:8554 -> 192.168.1.11 correspond au flux RTSP local.
-```
+Deux problèmes distincts se présentent donc :
 
-```sh
-3.124.225.12:8883 correspond à une connexion MQTT/TLS Tuya.
-```
+- Le remplacement des domaines visibles ne suffit pas à supprimer toutes les connexions cloud. Le SDK dispose vraisemblablement d’autres mécanismes de découverte, de cache ou de résolution.
+- Le remplacement à chaud de `dgiot` perturbe le fonctionnement du watchdog, pour une raison qui reste encore à déterminer.
 
-```sh
-63.177.1.197:1443 correspond à un endpoint HTTPS/Tuya ou assimilé.
-```
+Ces premiers essais montrent les limites d’une modification basée uniquement sur les chaînes de caractères. Ils montrent surtout qu’il serait prématuré de réintégrer notre binaire modifié dans le firmware.
 
-Et surtout : un ps montre que l'ancien dgiot est revenu, la caméra ayant rebooté.
+Il va désormais falloir comprendre plus précisément ce que contient `dgiot`, comment ses différents composants communiquent et, surtout, comment isoler les fonctionnalités cloud du reste de l’application.
 
-La cause a ensuite été précisée : dgiot avait ouvert /dev/watchdog, mais le descripteur avait également été hérité par telnetd. Après remplacement du processus, le nouveau dgiot ne pouvait donc pas toujours reprendre proprement le watchdog. Le reboot n’était pas une preuve suffisante que le patch du binaire était défectueux.
+Pour cela, nous allons quitter temporairement le shell de la caméra et travailler directement sur une copie de son firmware.
 
 # 6. Extraction et analyse de dgiot
 
