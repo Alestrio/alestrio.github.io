@@ -47,7 +47,7 @@ Deux ressources servent de point de départ :
 
 Une troisième ressource, le dépôt `berobloom/LSCIndoorCameraLocal1080p`, sera utilisée plus loin pour l’accès au **prompt U-Boot**. Cette méthode repose sur une interruption du démarrage normal en court-circuitant temporairement deux broches de la **flash SPI**, ce qui permet de reprendre la main avant le boot Linux.
 
-## 2.1 Activation de telnet
+## Activation de telnet
 
 L’accès root s’obtient en plaçant un fichier `product.cof` sur la carte SD de la caméra. Son contenu minimal est le suivant :
 
@@ -71,7 +71,7 @@ password: dgiot010
 
 Cet accès donne un shell root sur le système embarqué. C’est le point d’entrée principal pour observer le comportement runtime de la caméra, inspecter les processus, vérifier les ports ouverts, lire les partitions MTD et tester des modifications non persistantes.
 
-## 2.2 Flux RTSP local
+## Flux RTSP local
 
 La caméra expose également un flux **RTSP local** sur le port `8554`. Deux flux sont disponibles :
 
@@ -85,7 +85,7 @@ Le flux `main` correspond au flux principal, tandis que `sub` fournit un flux se
 Ce point est important pour l’objectif de l’analyse : la caméra possède déjà une fonction vidéo locale exploitable sans passer directement par l’application mobile. L’enjeu n’est donc pas de créer un accès vidéo local à partir de zéro, mais de préserver ce flux tout en comprenant et en limitant les communications cloud.
 
 
-## 2.4 Contraintes immédiates
+## Contraintes immédiates
 
 Les premières observations montrent plusieurs contraintes structurantes :
 
@@ -98,106 +98,193 @@ Les premières observations montrent plusieurs contraintes structurantes :
 Ces contraintes expliquent la stratégie retenue pour la suite : ne pas modifier immédiatement le firmware, mais commencer par observer le système en fonctionnement, sauvegarder les partitions, puis tester les modifications depuis des zones temporaires ou depuis la carte SD.
 
 
-# 3. Observation réseau : RTSP local, cloud Tuya et limites du filtrage externe
+# Observation réseau : RTSP local, cloud Tuya et limites du filtrage externe
 
-## 3.1 Connexion cloud principale
+Maintenant que nous disposons d'un accès root à la caméra et d'un flux vidéo local fonctionnel, la première étape consiste à observer son **comportement réseau**. Avant d'envisager une modification du firmware, il paraît pertinent de comprendre avec quelles machines la caméra communique, quels protocoles elle utilise et, surtout, dans quelle mesure son fonctionnement local dépend de ces communications distantes.
 
-Commande :
+## Identification des connexions cloud
+
+L'accès au système Linux embarqué permet d'inspecter directement les connexions réseau établies, sans nécessairement passer par une capture externe.
+
+Pour cela, nous utilisons la commande suivante :
 
 ```sh
 netstat -tupn
 ```
 
-Sortie notable :
+Les options utilisées permettent d'afficher les connexions TCP et UDP, de conserver les adresses et ports sous leur forme numérique, et d'identifier les processus associés aux sockets.
 
-```sh
-tcp 0 0 192.168.1.12:55804 3.124.225.12:8883 ESTABLISHED 124/dgiot
+Une première connexion attire particulièrement l'attention :
+
+```text
+tcp  0  0  192.168.1.12:55804  3.124.225.12:8883  ESTABLISHED  124/dgiot
 ```
 
-Interprétation :
+Plusieurs informations peuvent être extraites de cette ligne :
 
-dgiot maintient une connexion TCP sortante ;
+- `192.168.1.12` : adresse IP locale de la caméra ;
+- `3.124.225.12` : adresse IP distante ;
+- `8883` : port TCP distant ;
+- `ESTABLISHED` : connexion TCP effectivement établie ;
+- `124/dgiot` : processus propriétaire de la socket.
 
-port distant 8883 ;
+Le port `8883` est conventionnellement associé à **MQTT over TLS**, un protocole couramment utilisé dans les architectures IoT pour assurer la communication entre un équipement et une infrastructure distante.
 
-8883 correspond typiquement à MQTT over TLS ;
+Dans le cas de cette caméra, cette connexion pourrait notamment être utilisée pour la remontée d'état de l'équipement, la réception de commandes depuis l'application mobile, le maintien de la présence en ligne ou encore la négociation de sessions distantes.
 
-cette connexion semble être le canal cloud / contrôle / keepalive.
+À ce stade, il ne s'agit toutefois que d'une hypothèse. L'identification du port distant ne suffit pas à caractériser précisément le contenu des échanges, et rien ne permet encore d'affirmer que des données vidéo transitent par cette connexion.
 
-Je ne peux pas affirmer que toute la vidéo transite par cette session. Elle semble plutôt être le canal cloud principal de la caméra. Le flux vidéo local, lui, est exposé en RTSP sur 8554.
+En revanche, nous disposons déjà d'une information intéressante : **la connexion distante est directement portée par le processus `dgiot`**.
 
-## 3.2 Ne pas tuer dgiot
+## Un processus applicatif central : dgiot
 
-Test envisagé :
+Une première idée, assez naïve, serait de simplement arrêter le processus responsable des communications distantes :
 
 ```sh
 killall dgiot
 ```
 
-Mais conclusion :
+Cette approche se heurte cependant à l'architecture logicielle de la caméra. Contrairement à un système Linux classique, dans lequel les différentes fonctionnalités peuvent être réparties entre plusieurs services indépendants, une grande partie de la logique applicative semble ici regroupée dans un même exécutable.
 
-tuer dgiot rend la caméra inutilisable ;
+Le processus `dgiot` semble notamment prendre en charge :
 
-dgiot est probablement le process central : cloud, RTSP, HTTP, contrôle caméra ;
+- la gestion des flux audio et vidéo ;
+- l'exposition du serveur RTSP local ;
+- les communications avec l'infrastructure Tuya ;
+- la gestion de l'état et des fonctionnalités de la caméra ;
+- l'alimentation du watchdog matériel.
 
-## 3.3 Sniffer le flux RTSP local
+Arrêter ce processus revient donc à supprimer une grande partie des fonctionnalités de l'équipement, y compris celles que nous cherchons précisément à conserver.
 
-Exemple de flux observé :
+C'est une première difficulté de cette investigation : **il n'existe pas, à première vue, de service cloud indépendant que l'on pourrait simplement désactiver**.
 
-192.168.1.12.8554 -> 10.128.0.20.52590
-10.128.0.20.52590 -> 192.168.1.12.8554
+Il faudra donc soit intervenir au niveau réseau, en empêchant certaines communications, soit intervenir plus finement au sein du processus applicatif lui-même.
 
-Interprétation :
+## Observation du flux RTSP local
+
+En parallèle de l'observation des sockets directement depuis la caméra, une capture réseau est réalisée depuis le pare-feu FortiGate présent dans mon infrastructure.
+
+Ce dernier dispose d'un outil de capture de paquets accessible depuis son interface en ligne de commande :
 
 ```sh
-192.168.1.12 : caméra ;
+diagnose sniffer packet any 'host 192.168.1.12 and port 8554' 4 0 a
 ```
 
-10.128.0.20 : machine Homelab, Home Assistant ;
+Cette commande permet de restreindre la capture aux communications impliquant l'adresse IP de la caméra et le port `8554`, utilisé par son serveur RTSP.
 
-8554 : flux RTSP local ;
+Lors de la consultation du flux vidéo depuis mon Homelab, les échanges suivants sont notamment observés :
 
-ce trafic n’est pas un upload cloud, mais un flux local caméra vers client.
+```text
+192.168.1.12.8554  -> 10.128.0.20.52590
+10.128.0.20.52590 -> 192.168.1.12.8554
+```
 
-## 3.4 Piège constaté
+L'adresse `10.128.0.20` correspond à la machine hébergeant Home Assistant dans mon infrastructure.
 
-Malgré la route par défaut vers le FortiGate, la session FortiGate ne remontait pas clairement :
+Nous observons donc bien une communication directe entre la caméra et un client RTSP situé sur un autre sous-réseau local.
 
+Ces échanges ne doivent pas être confondus avec une éventuelle transmission vidéo vers le cloud. Ils correspondent ici à la session locale initiée par le client pour consulter la caméra.
+
+Nous pouvons désormais distinguer au moins deux types de communications :
+
+| Communication | Destination | Port | Usage identifié ou supposé |
+|---|---|---|---|
+| RTSP | Home Assistant | TCP 8554 | Consultation vidéo locale |
+| MQTT/TLS présumé | Infrastructure distante | TCP 8883 | Communication cloud |
+
+Cette distinction est essentielle pour la suite : l'objectif n'est pas d'empêcher la caméra de communiquer, mais de **conserver les communications nécessaires à son fonctionnement local tout en supprimant ses dépendances distantes**.
+
+## Une difficulté liée à la topologie réseau
+
+Le FortiGate constitue normalement un point d'observation intéressant pour analyser et contrôler les communications de la caméra.
+
+Une recherche dans sa table de sessions est donc réalisée :
+
+```sh
+diagnose sys session filter clear
+diagnose sys session filter src 192.168.1.12
+diagnose sys session list
+diagnose sys session filter clear
+```
+
+Cependant, malgré la présence d'une route par défaut vers le FortiGate sur la caméra, la recherche ne retourne pas les sessions attendues :
+
+```text
 total session: 0
+```
 
-## 3.5 Idée initiale : bloquer UDP
+Ce résultat est assez surprenant, puisque la connexion distante est bien visible depuis le système embarqué.
 
-But :
+Il ne permet toutefois pas de conclure à une absence de trafic. Une table de sessions ne fournit une vision que des communications prises en charge par le pare-feu, à un instant donné et dans le périmètre du filtre appliqué.
 
-garder HTTP/HTTPS ou MQTT cloud ;
+La cause exacte de cette absence de visibilité n'a pas été établie à ce stade de l'investigation.
 
-bloquer les flux vidéo/P2P potentiellement en UDP.
+Cette observation met néanmoins en évidence une limite de mon approche initiale : pour pouvoir contrôler efficacement les communications d'un équipement, il faut d'abord s'assurer que le point de filtrage dispose effectivement d'une visibilité sur l'ensemble de ses flux.
 
-Règles conceptuelles :
+## Première stratégie envisagée : filtrer les communications UDP
 
-CAMERA -> DNS local : ACCEPT
-CAMERA -> NTP local : ACCEPT
-CAMERA -> MQTT TLS / TCP 8883 : ACCEPT
-CAMERA -> UDP Internet : DENY
-CAMERA -> ALL : DENY
+Une première stratégie intermédiaire consiste à ne pas couper immédiatement l'ensemble des communications cloud, mais à essayer de dissocier le **plan de contrôle** du **plan de données**.
 
-## 3.6 Limite
+L'idée serait de conserver temporairement les communications nécessaires à la gestion de la caméra, notamment MQTT, tout en bloquant les communications UDP sortantes susceptibles d'être utilisées par des mécanismes de transmission vidéo distante ou de communication P2P.
 
-La vraie solution propre n’est pas uniquement une règle firewall. C’est une topologie où la caméra est placée derrière un SSID/VLAN IoT contrôlé par le FortiGate.
+Les règles envisagées seraient alors les suivantes, pour les nouvelles connexions initiées par la caméra :
 
-Architecture cible :
+| Destination | Protocole | Action |
+|---|---|---|
+| Résolveur DNS local | TCP/UDP 53 | Autoriser |
+| Serveur NTP local | UDP 123 | Autoriser |
+| Infrastructure MQTT distante | TCP 8883 | Autoriser temporairement |
+| Internet | UDP | Bloquer |
+| Autres destinations | Tous | Bloquer par défaut |
 
-Caméra
-  -> SSID/VLAN IoT
-  -> FortiGate = seule gateway
-  -> Box
-  -> Internet
+Les connexions RTSP initiées depuis Home Assistant resteraient autorisées par une règle distincte.
 
-Mais contrainte pratique :
+Cette stratégie présente l'avantage de permettre une investigation progressive, sans supprimer immédiatement toutes les fonctionnalités distantes.
 
-pas encore de borne Wi-Fi dédiée ;
+Elle repose toutefois sur une hypothèse : que les différents usages réseau puissent être suffisamment distingués par leurs protocoles et leurs ports.
 
-besoin d’une solution transitoire.
+Or, un flux vidéo distant peut également transiter sur TCP, éventuellement au sein d'une connexion chiffrée ou via un serveur relais. À l'inverse, certaines communications UDP peuvent être nécessaires à des fonctionnalités légitimes.
+
+Le filtrage UDP constitue donc une piste expérimentale, mais ne permet pas à lui seul de garantir l'absence de transmission vidéo vers l'extérieur.
+
+## Vers une isolation réseau de la caméra
+
+D'un point de vue purement réseau, une architecture plus adaptée consisterait à placer la caméra dans un **VLAN dédié aux équipements IoT**, associé à un SSID spécifique et dont le FortiGate constituerait l'unique passerelle vers les autres réseaux.
+
+L'architecture cible serait la suivante :
+
+```text
+                      Internet
+                          |
+                         Box
+                          |
+                      FortiGate
+                       /      \
+                      /        \
+               VLAN Homelab   VLAN IoT
+                    |             |
+             Home Assistant    SSID IoT
+                                  |
+                            Caméra LSC
+```
+
+Une telle segmentation permettrait notamment de :
+
+- contrôler les communications sortantes de la caméra ;
+- interdire par défaut son accès à Internet ;
+- limiter ses communications avec les autres équipements du réseau ;
+- autoriser explicitement l'accès RTSP depuis Home Assistant ;
+- centraliser l'observation et la journalisation des flux réseau.
+
+Cette solution présente également l'avantage de ne nécessiter aucune modification du firmware de la caméra.
+
+Cependant, au moment de cette investigation, je ne dispose pas encore d'une borne Wi-Fi dédiée permettant de mettre en place cette architecture dans les conditions souhaitées.
+
+Par ailleurs, le filtrage externe ne répond que partiellement à l'objectif initial. Il permet d'empêcher les communications cloud, mais ne supprime pas les mécanismes applicatifs qui en sont responsables. La caméra pourrait ainsi continuer à tenter de résoudre des noms de domaine, d'établir des connexions distantes ou de se reconnecter périodiquement à des services devenus inaccessibles.
+
+Puisque nous disposons désormais d'un accès root au système embarqué, une autre approche devient envisageable : **intervenir directement sur la configuration réseau de la caméra**, indépendamment du pare-feu externe.
+
+C'est cette piste que nous allons explorer dans un premier temps, avant d'envisager des modifications plus profondes du firmware.
 
 # 4. Premier contournement : blackhole réseau depuis la caméra
 
