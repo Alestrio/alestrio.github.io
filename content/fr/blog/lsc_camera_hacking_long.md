@@ -23,182 +23,122 @@ L'intelligence artificielle a été utilisée pour aider lors de l'enquête et d
 
 # Introduction
 
-Les **objets connectés grand public** exposent rarement une frontière nette entre **fonctionnalités locales** et **dépendances distantes**. Le cas des **caméras IP compatibles Tuya** l’illustre assez bien : pour une vingtaine d’euros chez Action, on trouve une **caméra LSC 1080P** capable de fournir un **flux RTSP** sur le réseau local, tout en maintenant en parallèle des **connexions sortantes** vers l’infrastructure cloud du constructeur. L’objectif de départ est donc simple : **rendre locale une caméra pensée pour le cloud**.
+Une caméra IP à une vingtaine d’euros, un flux vidéo accessible depuis Home Assistant… et des connexions permanentes vers Internet. C’est le point de départ de cette investigation sur une caméra **LSC Smart Connect 1080P**, vendue chez Action et intégrée à l’écosystème Tuya.
 
-Cet article présente l’analyse d’une **caméra LSC 1080P** basée sur un **SoC Fullhan** et un environnement **Linux embarqué**. Le but n’est pas de proposer une méthode universelle de suppression du cloud Tuya, mais de documenter une **démarche expérimentale et reproductible** : obtenir un **accès système**, observer le **comportement réseau**, sauvegarder les **partitions**, extraire le **firmware**, identifier les **composants critiques**, puis tester les modifications **en runtime** avant toute tentative persistante.
+Mon objectif est simple : **rendre locale une caméra pensée pour le cloud**. Le flux RTSP existe déjà ; il s’agit de le conserver tout en supprimant, autant que possible, les dépendances à l’infrastructure distante.
 
-La contrainte principale est que le processus applicatif central, **`dgiot`**, concentre plusieurs responsabilités : services **audio/vidéo**, **RTSP local**, **communication cloud**, logique applicative **Tuya** et alimentation du **watchdog matériel**. Une modification trop brutale peut donc entraîner une perte du **flux local**, un **reboot**, voire une caméra inutilisable. La démarche retenue consiste à avancer par étapes : conserver l’**accès local**, garder le **RTSP fonctionnel**, identifier les **connexions réellement établies**, tester les **blocages ou patchs** sans modifier immédiatement le firmware, puis ne **flasher** qu’après validation.
+L’exercice est moins trivial qu’il n’y paraît. Une grande partie des fonctionnalités est regroupée dans un seul processus, `dgiot`. Le système racine est en lecture seule et un watchdog matériel impose de maintenir l’application en fonctionnement.
 
-L’analyse met rapidement en évidence plusieurs contraintes classiques des **systèmes embarqués fermés** : partition racine **SquashFS en lecture seule**, configuration persistante limitée à une zone **JFFS2**, scripts d’initialisation non modifiables directement, **watchdog matériel**, et **bootloader** accessible seulement sous conditions. Ces éléments imposent une approche prudente, où chaque hypothèse doit être vérifiée sur le système réel avant d’être transformée en **patch**.
+Nous allons donc partir de l’observation réseau, tester quelques modifications réversibles, puis remonter progressivement jusqu’au firmware ARM et au bootloader U-Boot. L’idée n’est pas de proposer une méthode universelle pour les caméras Tuya, mais de documenter une investigation : les hypothèses, les fausses pistes et les résultats obtenus, sans flasher avant d’avoir validé les modifications en fonctionnement.
 
-Nous verrons ainsi comment l’**observation réseau** conduit à une première stratégie de blocage par **routes locales**, pourquoi un simple **filtrage externe** ne suffit pas toujours, comment le binaire **`dgiot`** peut être analysé, et comment certains appels liés au **P2P** ou au **stockage cloud Tuya** peuvent être identifiés comme cibles potentielles. Enfin, l’article aborde le passage plus sensible vers l’accès **U-Boot par UART**, obtenu en exploitant le comportement de démarrage de la **flash SPI**, étape nécessaire pour envisager une reprise de contrôle plus durable du firmware.
+# Base de départ : accès root et RTSP local
 
+Cette caméra a déjà fait l’objet de plusieurs travaux de reverse engineering. Autant s’appuyer dessus plutôt que de repartir de zéro.
 
-# Base de départ : caméra connue, accès root et RTSP local
+Les caractéristiques documentées de la plateforme sont les suivantes :
 
-Avant de commencer l’analyse, il faut préciser que cette caméra n’est pas un matériel totalement inconnu. Plusieurs travaux existants documentent déjà une partie de son fonctionnement, notamment l’activation de telnet, l’existence d’un flux RTSP local et certaines propriétés du firmware.
+| Composant | Caractéristique |
+|---|---|
+| Modèle | LSC Smart Connect 1080P |
+| SoC | Fullhan FH8626V100 |
+| Architecture | ARMv7, 32 bits, little-endian |
+| Noyau | Linux 4.9.129 |
+| Firmware | Branche 7.6.x |
 
-La caméra étudiée est une **LSC Smart Connect 1080P**, vendue chez Action et intégrée à l’écosystème **Tuya**. Les analyses précédentes indiquent une plateforme basée sur un **SoC Fullhan FH8626V100**, avec un noyau **Linux 4.9.129**, un firmware de la branche **7.6.x**, et une architecture **ARMv7 32 bits little-endian**.
+Trois ressources servent de point de départ :
 
-Deux ressources servent de point de départ :
+- L’article d’Alexander Bilz, pour l’identification du matériel, l’accès système et les services exposés.
+- Le dépôt `guino/LSC1080P`, pour l’activation de Telnet via `product.cof`.
+- Le dépôt `berobloom/LSCIndoorCameraLocal1080p`, que nous retrouverons plus loin pour l’accès à U-Boot.
 
-* l’article d’Alexander Bilz, qui documente l’accès système, les ports exposés et plusieurs caractéristiques du firmware ;
-* le dépôt `guino/LSC1080P`, qui fournit notamment la méthode d’activation de telnet via un fichier `product.cof`.
+## Obtenir un shell root
 
-Une troisième ressource, le dépôt `berobloom/LSCIndoorCameraLocal1080p`, sera utilisée plus loin pour l’accès au **prompt U-Boot**. Cette méthode repose sur une interruption du démarrage normal en court-circuitant temporairement deux broches de la **flash SPI**, ce qui permet de reprendre la main avant le boot Linux.
-
-## Activation de telnet
-
-L’accès root s’obtient en plaçant un fichier `product.cof` sur la carte SD de la caméra. Son contenu minimal est le suivant :
+Il suffit de placer un fichier `product.cof` sur la carte SD :
 
 ```ini
 [DEFAULT_SETTING]
 telnet=1
 ```
 
-Après insertion de la carte SD et redémarrage de la caméra, un serveur telnet est lancé. La connexion se fait ensuite depuis le réseau local :
+Après insertion de la carte et redémarrage, la caméra lance un serveur Telnet. Sur mon réseau, la connexion se fait ainsi :
 
 ```sh
 telnet 192.168.1.12
 ```
 
-Les identifiants connus sont :
+Les identifiants documentés pour ce firmware sont :
 
 ```text
 login: root
 password: dgiot010
 ```
 
-Cet accès donne un shell root sur le système embarqué. C’est le point d’entrée principal pour observer le comportement runtime de la caméra, inspecter les processus, vérifier les ports ouverts, lire les partitions MTD et tester des modifications non persistantes.
+Nous disposons alors d’un shell root pour inspecter les processus, les connexions réseau et les partitions de la caméra.
 
-## Flux RTSP local
+Attention : Telnet ne chiffre pas les échanges et ces identifiants sont connus publiquement. Je réserve donc cet accès au réseau local d’investigation, sans l’exposer à Internet.
 
-La caméra expose également un flux **RTSP local** sur le port `8554`. Deux flux sont disponibles :
+## Récupérer le flux vidéo
+
+La caméra expose deux flux RTSP sur le port `8554` :
 
 ```text
 rtsp://192.168.1.12:8554/main
 rtsp://192.168.1.12:8554/sub
 ```
 
-Le flux `main` correspond au flux principal, tandis que `sub` fournit un flux secondaire, généralement plus léger.
+`main` correspond au flux principal, `sub` au flux secondaire, généralement moins gourmand en bande passante.
 
-Ce point est important pour l’objectif de l’analyse : la caméra possède déjà une fonction vidéo locale exploitable sans passer directement par l’application mobile. L’enjeu n’est donc pas de créer un accès vidéo local à partir de zéro, mais de préserver ce flux tout en comprenant et en limitant les communications cloud.
+Il est donc déjà possible de consulter la vidéo sans passer par l’application mobile. C’est aussi notre principal critère de non-régression : après chaque modification, le RTSP doit rester fonctionnel.
 
+# Observation réseau : à qui parle la caméra ?
 
-## Contraintes immédiates
+## Une connexion distante et un processus central
 
-Les premières observations montrent plusieurs contraintes structurantes :
-
-* le système racine est monté en **lecture seule** ;
-* la partition persistante modifiable est située sous `/etc/conf` ;
-* les scripts d’initialisation classiques ne peuvent pas être modifiés directement ;
-* le processus `dgiot` est nécessaire au fonctionnement global de la caméra ;
-* un watchdog matériel provoque un redémarrage si l’application principale ne l’alimente plus correctement.
-
-Ces contraintes expliquent la stratégie retenue pour la suite : ne pas modifier immédiatement le firmware, mais commencer par observer le système en fonctionnement, sauvegarder les partitions, puis tester les modifications depuis des zones temporaires ou depuis la carte SD.
-
-
-# Observation réseau : RTSP local, cloud Tuya et limites du filtrage externe
-
-Maintenant que nous disposons d'un accès root à la caméra et d'un flux vidéo local fonctionnel, la première étape consiste à observer son **comportement réseau**. Avant d'envisager une modification du firmware, il paraît pertinent de comprendre avec quelles machines la caméra communique, quels protocoles elle utilise et, surtout, dans quelle mesure son fonctionnement local dépend de ces communications distantes.
-
-## Identification des connexions cloud
-
-L'accès au système Linux embarqué permet d'inspecter directement les connexions réseau établies, sans nécessairement passer par une capture externe.
-
-Pour cela, nous utilisons la commande suivante :
+Depuis le shell de la caméra, la commande suivante permet de lister les sockets réseau et leurs processus associés :
 
 ```sh
 netstat -tupn
 ```
 
-Les options utilisées permettent d'afficher les connexions TCP et UDP, de conserver les adresses et ports sous leur forme numérique, et d'identifier les processus associés aux sockets.
-
-Une première connexion attire particulièrement l'attention :
+Une connexion attire mon attention :
 
 ```text
 tcp  0  0  192.168.1.12:55804  3.124.225.12:8883  ESTABLISHED  124/dgiot
 ```
 
-Plusieurs informations peuvent être extraites de cette ligne :
+Le processus `dgiot` maintient une connexion TCP vers `3.124.225.12`, sur le port `8883`. Ce port est habituellement utilisé pour **MQTT over TLS**, notamment pour les remontées d’état et la réception de commandes des équipements IoT.
 
-- `192.168.1.12` : adresse IP locale de la caméra ;
-- `3.124.225.12` : adresse IP distante ;
-- `8883` : port TCP distant ;
-- `ESTABLISHED` : connexion TCP effectivement établie ;
-- `124/dgiot` : processus propriétaire de la socket.
+C’est un indice, pas une identification formelle du protocole. Rien ne permet encore de dire si cette connexion transporte de la vidéo.
 
-Le port `8883` est conventionnellement associé à **MQTT over TLS**, un protocole couramment utilisé dans les architectures IoT pour assurer la communication entre un équipement et une infrastructure distante.
+Pourquoi ne pas simplement arrêter `dgiot` ? Parce que le binaire semble regrouper la gestion audio/vidéo, le serveur RTSP, les communications Tuya et l’alimentation du watchdog. Tuer le processus reviendrait à perdre les fonctionnalités que nous cherchons à conserver.
 
-Dans le cas de cette caméra, cette connexion pourrait notamment être utilisée pour la remontée d'état de l'équipement, la réception de commandes depuis l'application mobile, le maintien de la présence en ligne ou encore la négociation de sessions distantes.
+## Distinguer le RTSP local du trafic distant
 
-À ce stade, il ne s'agit toutefois que d'une hypothèse. L'identification du port distant ne suffit pas à caractériser précisément le contenu des échanges, et rien ne permet encore d'affirmer que des données vidéo transitent par cette connexion.
-
-En revanche, nous disposons déjà d'une information intéressante : **la connexion distante est directement portée par le processus `dgiot`**.
-
-## Un processus applicatif central : dgiot
-
-Une première idée, assez naïve, serait de simplement arrêter le processus responsable des communications distantes :
-
-```sh
-killall dgiot
-```
-
-Cette approche se heurte cependant à l'architecture logicielle de la caméra. Contrairement à un système Linux classique, dans lequel les différentes fonctionnalités peuvent être réparties entre plusieurs services indépendants, une grande partie de la logique applicative semble ici regroupée dans un même exécutable.
-
-Le processus `dgiot` semble notamment prendre en charge :
-
-- la gestion des flux audio et vidéo ;
-- l'exposition du serveur RTSP local ;
-- les communications avec l'infrastructure Tuya ;
-- la gestion de l'état et des fonctionnalités de la caméra ;
-- l'alimentation du watchdog matériel.
-
-Arrêter ce processus revient donc à supprimer une grande partie des fonctionnalités de l'équipement, y compris celles que nous cherchons précisément à conserver.
-
-C'est une première difficulté de cette investigation : **il n'existe pas, à première vue, de service cloud indépendant que l'on pourrait simplement désactiver**.
-
-Il faudra donc soit intervenir au niveau réseau, en empêchant certaines communications, soit intervenir plus finement au sein du processus applicatif lui-même.
-
-## Observation du flux RTSP local
-
-En parallèle de l'observation des sockets directement depuis la caméra, une capture réseau est réalisée depuis le pare-feu FortiGate présent dans mon infrastructure.
-
-Ce dernier dispose d'un outil de capture de paquets accessible depuis son interface en ligne de commande :
+Depuis mon FortiGate, je capture les échanges sur le port RTSP :
 
 ```sh
 diagnose sniffer packet any 'host 192.168.1.12 and port 8554' 4 0 a
 ```
 
-Cette commande permet de restreindre la capture aux communications impliquant l'adresse IP de la caméra et le port `8554`, utilisé par son serveur RTSP.
-
-Lors de la consultation du flux vidéo depuis mon Homelab, les échanges suivants sont notamment observés :
+Lors de la consultation de la caméra depuis Home Assistant, j’observe notamment :
 
 ```text
 192.168.1.12.8554  -> 10.128.0.20.52590
 10.128.0.20.52590 -> 192.168.1.12.8554
 ```
 
-L'adresse `10.128.0.20` correspond à la machine hébergeant Home Assistant dans mon infrastructure.
+L’adresse `10.128.0.20` correspond à la machine hébergeant Home Assistant dans mon Homelab. Il s’agit bien ici d’une session RTSP locale entre deux sous-réseaux, et non d’un envoi de données vers Internet.
 
-Nous observons donc bien une communication directe entre la caméra et un client RTSP situé sur un autre sous-réseau local.
+| Communication | Destination | Port |
+|---|---|---|
+| RTSP local | Home Assistant | TCP 8554 |
+| MQTT/TLS présumé | Infrastructure distante | TCP 8883 |
 
-Ces échanges ne doivent pas être confondus avec une éventuelle transmission vidéo vers le cloud. Ils correspondent ici à la session locale initiée par le client pour consulter la caméra.
+Le trafic à préserver et celui à investiguer commencent donc à se distinguer.
 
-Nous pouvons désormais distinguer au moins deux types de communications :
+## Pourquoi ne pas simplement utiliser le pare-feu ?
 
-| Communication | Destination | Port | Usage identifié ou supposé |
-|---|---|---|---|
-| RTSP | Home Assistant | TCP 8554 | Consultation vidéo locale |
-| MQTT/TLS présumé | Infrastructure distante | TCP 8883 | Communication cloud |
-
-Cette distinction est essentielle pour la suite : l'objectif n'est pas d'empêcher la caméra de communiquer, mais de **conserver les communications nécessaires à son fonctionnement local tout en supprimant ses dépendances distantes**.
-
-## Une difficulté liée à la topologie réseau
-
-Le FortiGate constitue normalement un point d'observation intéressant pour analyser et contrôler les communications de la caméra.
-
-Une recherche dans sa table de sessions est donc réalisée :
+En théorie, le FortiGate devrait permettre de contrôler les communications de la caméra. Pourtant, en consultant sa table de sessions :
 
 ```sh
 diagnose sys session filter clear
@@ -207,183 +147,83 @@ diagnose sys session list
 diagnose sys session filter clear
 ```
 
-Cependant, malgré la présence d'une route par défaut vers le FortiGate sur la caméra, la recherche ne retourne pas les sessions attendues :
+J’obtiens :
 
 ```text
 total session: 0
 ```
 
-Ce résultat est assez surprenant, puisque la connexion distante est bien visible depuis le système embarqué.
+C’est surprenant : la caméra possède une route par défaut vers le FortiGate et affiche une connexion TCP établie. La cause exacte de cette absence de visibilité n’est pas identifiée à ce stade. Elle ne prouve ni l’absence de trafic ni un contournement du pare-feu.
 
-Il ne permet toutefois pas de conclure à une absence de trafic. Une table de sessions ne fournit une vision que des communications prises en charge par le pare-feu, à un instant donné et dans le périmètre du filtre appliqué.
+Une première piste envisagée était de distinguer le plan de contrôle des éventuels flux vidéo distants en filtrant les communications sortantes :
 
-La cause exacte de cette absence de visibilité n'a pas été établie à ce stade de l'investigation.
-
-Cette observation met néanmoins en évidence une limite de mon approche initiale : pour pouvoir contrôler efficacement les communications d'un équipement, il faut d'abord s'assurer que le point de filtrage dispose effectivement d'une visibilité sur l'ensemble de ses flux.
-
-## Première stratégie envisagée : filtrer les communications UDP
-
-Une première stratégie intermédiaire consiste à ne pas couper immédiatement l'ensemble des communications cloud, mais à essayer de dissocier le **plan de contrôle** du **plan de données**.
-
-L'idée serait de conserver temporairement les communications nécessaires à la gestion de la caméra, notamment MQTT, tout en bloquant les communications UDP sortantes susceptibles d'être utilisées par des mécanismes de transmission vidéo distante ou de communication P2P.
-
-Les règles envisagées seraient alors les suivantes, pour les nouvelles connexions initiées par la caméra :
-
-| Destination | Protocole | Action |
+| Destination | Protocole | Action envisagée |
 |---|---|---|
-| Résolveur DNS local | TCP/UDP 53 | Autoriser |
-| Serveur NTP local | UDP 123 | Autoriser |
-| Infrastructure MQTT distante | TCP 8883 | Autoriser temporairement |
+| DNS local | TCP/UDP 53 | Autoriser |
+| NTP local | UDP 123 | Autoriser |
+| Service MQTT présumé | TCP 8883 | Autoriser temporairement |
 | Internet | UDP | Bloquer |
 | Autres destinations | Tous | Bloquer par défaut |
 
-Les connexions RTSP initiées depuis Home Assistant resteraient autorisées par une règle distincte.
+Les connexions RTSP initiées depuis Home Assistant seraient autorisées séparément. Ce filtrage reste une hypothèse de travail : un flux vidéo peut aussi transiter sur TCP ou passer par un relais.
 
-Cette stratégie présente l'avantage de permettre une investigation progressive, sans supprimer immédiatement toutes les fonctionnalités distantes.
-
-Elle repose toutefois sur une hypothèse : que les différents usages réseau puissent être suffisamment distingués par leurs protocoles et leurs ports.
-
-Or, un flux vidéo distant peut également transiter sur TCP, éventuellement au sein d'une connexion chiffrée ou via un serveur relais. À l'inverse, certaines communications UDP peuvent être nécessaires à des fonctionnalités légitimes.
-
-Le filtrage UDP constitue donc une piste expérimentale, mais ne permet pas à lui seul de garantir l'absence de transmission vidéo vers l'extérieur.
-
-## Vers une isolation réseau de la caméra
-
-D'un point de vue purement réseau, une architecture plus adaptée consisterait à placer la caméra dans un **VLAN dédié aux équipements IoT**, associé à un SSID spécifique et dont le FortiGate constituerait l'unique passerelle vers les autres réseaux.
-
-L'architecture cible serait la suivante :
+L’architecture que je privilégierais pour isoler durablement ce type d’équipement serait plutôt la suivante :
 
 ```text
-                      Internet
-                          |
-                         Box
-                          |
-                      FortiGate
-                       /      \
-                      /        \
-               VLAN Homelab   VLAN IoT
-                    |             |
-             Home Assistant    SSID IoT
-                                  |
+                     Internet
+                         |
+                        Box
+                         |
+                     FortiGate
+                      /      \
+              VLAN Homelab   VLAN IoT
+                   |             |
+            Home Assistant    SSID IoT
+                                 |
                             Caméra LSC
 ```
 
-Une telle segmentation permettrait notamment de :
+Avec le FortiGate comme unique passerelle, on pourrait interdire l’accès à Internet par défaut et n’autoriser que les échanges locaux nécessaires.
 
-- contrôler les communications sortantes de la caméra ;
-- interdire par défaut son accès à Internet ;
-- limiter ses communications avec les autres équipements du réseau ;
-- autoriser explicitement l'accès RTSP depuis Home Assistant ;
-- centraliser l'observation et la journalisation des flux réseau.
+Je ne dispose toutefois pas encore de la borne Wi-Fi dédiée nécessaire à cette configuration. Et surtout, même isolée, la caméra continuerait potentiellement à tenter de joindre son cloud.
 
-Cette solution présente également l'avantage de ne nécessiter aucune modification du firmware de la caméra.
+Puisque nous avons un accès root, essayons plutôt d’agir directement sur la caméra.
 
-Cependant, au moment de cette investigation, je ne dispose pas encore d'une borne Wi-Fi dédiée permettant de mettre en place cette architecture dans les conditions souhaitées.
+# Premier contournement : blackhole réseau
 
-Par ailleurs, le filtrage externe ne répond que partiellement à l'objectif initial. Il permet d'empêcher les communications cloud, mais ne supprime pas les mécanismes applicatifs qui en sont responsables. La caméra pourrait ainsi continuer à tenter de résoudre des noms de domaine, d'établir des connexions distantes ou de se reconnecter périodiquement à des services devenus inaccessibles.
+## Détourner une route IP
 
-Puisque nous disposons désormais d'un accès root au système embarqué, une autre approche devient envisageable : **intervenir directement sur la configuration réseau de la caméra**, indépendamment du pare-feu externe.
-
-C'est cette piste que nous allons explorer dans un premier temps, avant d'envisager des modifications plus profondes du firmware.
-
-# Premier contournement : blackhole réseau depuis la caméra
-
-Puisque nous disposons d'un accès root au système embarqué, il est possible d'intervenir directement sur la **table de routage de la caméra**. Cette approche présente un intérêt particulier à ce stade de l'investigation : elle ne nécessite aucune modification du firmware, ne dépend pas de la configuration du pare-feu externe et reste facilement réversible.
-
-L'objectif est de rendre inaccessible une destination distante identifiée précédemment, tout en conservant le fonctionnement normal du réseau local.
-
-## Principe du détournement de route
-
-Pour rappel, la commande `netstat -tunp` nous a permis d'identifier une connexion sortante vers l'adresse suivante :
-
-```text
-3.124.225.12:8883
-```
-
-En fonctionnement normal, les paquets destinés à cette adresse sont transmis à la passerelle par défaut de la caméra, qui se charge ensuite de les acheminer vers Internet.
-
-Cependant, le routage IP repose sur le principe du **Longest Prefix Match** : lorsqu'il existe plusieurs routes correspondant à une adresse de destination, la route possédant le préfixe le plus spécifique est sélectionnée.
-
-Il est donc possible d'ajouter une route spécifique `/32` vers cette adresse IP, en lui associant une passerelle qui n'est pas en mesure d'acheminer les paquets.
+Pour rendre inaccessible le serveur distant identifié précédemment, j’ajoute une route spécifique vers `3.124.225.12`, en utilisant comme passerelle une adresse du réseau local qui ne route pas le trafic :
 
 ```sh
 route add -host 3.124.225.12 gw 192.168.1.31
-```
-
-L'adresse `192.168.1.31` est choisie arbitrairement sur le réseau local, à condition qu'elle ne corresponde pas à un équipement capable de router ce trafic.
-
-Le comportement recherché est le suivant :
-
-```text
-                         Caméra LSC
-                        192.168.1.12
-                              |
-                     Table de routage
-                              |
-              +---------------+---------------+
-              |                               |
-      Destination quelconque          3.124.225.12/32
-              |                               |
-      Passerelle par défaut            192.168.1.31
-              |                               |
-           Internet                    Pas de routage
-                                              X
-```
-
-La route spécifique prend ainsi le dessus sur la route par défaut pour cette unique destination.
-
-Si aucun équipement ne possède l'adresse `192.168.1.31`, le système tente de résoudre son adresse MAC à l'aide de requêtes ARP. En l'absence de réponse, les paquets ne peuvent pas être transmis.
-
-Il ne s'agit donc pas, au sens strict, d'une route de type `blackhole` telle qu'elle peut être configurée avec les outils réseau Linux modernes, mais plutôt d'un **détournement volontaire vers un prochain saut inaccessible**.
-
-Cette méthode reste néanmoins intéressante compte tenu de l'environnement Linux relativement minimaliste de la caméra.
-
-## Vérification de la table de routage
-
-Une fois la route ajoutée, il est possible de vérifier sa présence avec la commande suivante :
-
-```sh
 route -n
 ```
 
-L'entrée recherchée est de la forme suivante :
+L’entrée attendue est la suivante :
 
 ```text
 Destination     Gateway         Genmask          Flags Iface
 3.124.225.12    192.168.1.31    255.255.255.255  UGH   wlan0
 ```
 
-Les indicateurs associés à cette route permettent de préciser son fonctionnement :
+Une route `/32` est plus spécifique que la route par défaut : elle est donc prioritaire pour cette destination (*Longest Prefix Match*). Si le prochain saut `192.168.1.31` ne répond pas aux requêtes ARP, les paquets ne peuvent pas être transmis.
 
-| Indicateur | Signification |
-|---|---|
-| `U` | La route est active (Up). |
-| `G` | La route utilise une passerelle (Gateway). |
-| `H` | La route concerne un hôte unique (Host). |
+Ce n’est pas une véritable route de type `blackhole` au sens Linux, mais un détournement vers un prochain saut inaccessible. Le trafic destiné aux autres adresses, notamment le RTSP local, n’est pas directement affecté.
 
-Le masque `255.255.255.255` confirme que cette modification ne concerne qu'une seule adresse IP.
-
-Les communications avec les autres destinations, notamment le client RTSP local, ne sont donc pas directement affectées par cette modification.
-
-L'intérêt de cette méthode est également sa réversibilité. Il suffit de supprimer la route pour retrouver le comportement réseau initial :
+La modification est facilement réversible :
 
 ```sh
 route del -host 3.124.225.12
 ```
 
-Aucun fichier système ni composant applicatif n'a été modifié.
+Aucun changement du firmware n’est nécessaire.
 
-## Automatisation du blocage
+## Automatiser le blocage
 
-L'ajout manuel d'une route est suffisant pour réaliser un premier essai, mais présente un inconvénient évident : la modification de la table de routage est **volatile**.
+La route disparaît au redémarrage. En revanche, le répertoire `/etc/conf` est monté en lecture/écriture et son contenu est persistant.
 
-Lors d'un redémarrage de la caméra, le noyau reconstruit sa configuration réseau et la route ajoutée manuellement disparaît.
-
-L'idée est donc de créer un script capable de réappliquer automatiquement cette configuration.
-
-Le répertoire `/etc/conf`, contrairement à la majorité du système de fichiers de la caméra, est accessible en écriture et conserve son contenu après redémarrage. Il constitue donc un emplacement intéressant pour stocker ce script.
-
-Le script suivant est créé directement depuis la session telnet :
+J’y place donc un script qui attend jusqu’à 60 secondes l’initialisation du Wi-Fi, remplace la route et journalise son exécution :
 
 ```sh
 cat > /etc/conf/block_tuya_cloud.sh <<'EOF'
@@ -414,79 +254,33 @@ route -n >> /tmp/block_tuya_cloud.log
 EOF
 ```
 
-Le script est ensuite rendu exécutable :
+Pour le tester :
 
 ```sh
 chmod +x /etc/conf/block_tuya_cloud.sh
-```
-
-Son fonctionnement est relativement simple :
-
-1. Attendre que l'interface Wi-Fi `wlan0` dispose d'une adresse IP, pendant une durée maximale d'environ 60 secondes.
-2. Supprimer une éventuelle route précédemment configurée vers l'adresse cloud.
-3. Ajouter la nouvelle route.
-4. Enregistrer la date d'exécution et l'état de la table de routage dans un fichier de log.
-
-La suppression préalable de la route permet notamment de relancer le script plusieurs fois sans accumuler les entrées de routage.
-
-La journalisation dans `/tmp` est volontaire : à ce stade, il s'agit uniquement de conserver des informations de diagnostic pendant les essais, sans générer d'écritures répétées dans la mémoire flash.
-
-Le script peut alors être testé manuellement :
-
-```sh
 /etc/conf/block_tuya_cloud.sh
 
 cat /tmp/block_tuya_cloud.log
 route -n
 ```
 
-La présence de la route dans la table permet de vérifier que la configuration a bien été appliquée. En revanche, elle ne suffit pas à démontrer que l'ensemble des communications cloud est effectivement interrompu.
+Les logs sont placés dans `/tmp` afin d’éviter des écritures répétées en flash. La table de routage permet de vérifier si la modification a bien été appliquée ; elle ne suffit pas à démontrer l’absence de communications cloud.
 
-## Limites de cette première approche
+## Un premier pas, mais pas une solution
 
-Bien que simple à mettre en œuvre, cette méthode présente plusieurs limitations.
+Ce blocage présente trois limites :
 
-### Une dépendance à l'adresse IP distante
+- **Il cible une seule IP.** Un autre serveur ou une nouvelle résolution DNS suffit à rendre la route inefficace contre cette nouvelle destination.
+- **Il ne modifie pas `dgiot`.** Le SDK peut continuer ses tentatives de connexion et de reconnexion.
+- **Il n’est pas autonome.** Le script survit au redémarrage, mais ni la route ni les logs ne sont conservés.
 
-Le blocage repose sur une adresse IP observée à un instant donné.
+Le dernier point nous amène à un problème typique du Linux embarqué : le système racine est un SquashFS en lecture seule. La zone JFFS2 montée sous `/etc/conf` est modifiable, mais les scripts d’initialisation ne le sont pas directement.
 
-Rien ne garantit que l'infrastructure Tuya utilise systématiquement cette même adresse. Le SDK embarqué pourrait notamment disposer de plusieurs serveurs, de mécanismes de découverte dynamique, de serveurs de secours ou encore d'un cache local des destinations distantes.
+**Comment faire exécuter notre script automatiquement au démarrage sans modifier immédiatement le firmware ?**
 
-Il suffirait alors que la caméra établisse une connexion vers une autre adresse IP pour contourner cette configuration, sans même avoir conscience du blocage initial.
+C’est à partir de cette question que l’investigation va progressivement basculer du réseau vers le reverse engineering de `dgiot`.
 
-### Le comportement applicatif reste inchangé
 
-La modification intervient uniquement au niveau du routage IP.
-
-Le processus `dgiot` continue donc potentiellement à tenter de communiquer avec les services distants. Selon son implémentation, cela pourrait entraîner des tentatives de reconnexion périodiques, des expirations de temporisation ou de nouvelles résolutions DNS.
-
-Autrement dit, nous ne désactivons pas le cloud : nous empêchons simplement la caméra d'atteindre l'une de ses destinations.
-
-### Une persistance encore incomplète
-
-Le script est bien stocké dans un répertoire persistant, mais rien ne garantit son exécution lors du démarrage de la caméra.
-
-Il faut ici distinguer trois éléments :
-
-| Élément | Persistance après redémarrage |
-|---|---|
-| Script dans `/etc/conf` | Oui |
-| Route dans la table de routage | Non |
-| Logs dans `/tmp` | Non |
-
-Pour rendre le mécanisme réellement autonome, il reste donc à identifier un moyen d'exécuter le script après chaque démarrage.
-
-## Bilan et nouvelle problématique
-
-Cette première approche ne constitue pas une solution complète de suppression du cloud Tuya. Elle permet néanmoins de disposer d'un mécanisme de blocage local, ciblé, réversible et indépendant de l'infrastructure réseau externe.
-
-Surtout, elle fait apparaître une nouvelle problématique, plus intéressante du point de vue du reverse engineering :
-
-**Comment faire exécuter automatiquement un script personnalisé au démarrage d'un système Linux embarqué dont le système de fichiers racine est en lecture seule ?**
-
-Sur une distribution Linux classique, il suffirait de créer un service, une tâche cron ou de modifier un script d'initialisation. Sur cette caméra, les possibilités sont nettement plus limitées.
-
-Nous allons donc nous intéresser à l'organisation du système de fichiers, à la séquence de démarrage de la caméra, puis aux différents points d'accroche potentiellement exploitables au sein de son firmware.
 
 # 5. Contraintes, fausses pistes et premiers enseignements
 
