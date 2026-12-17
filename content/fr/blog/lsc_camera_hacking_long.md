@@ -20,6 +20,7 @@ L'intelligence artificielle a été utilisée pour aider lors de l'enquête et d
 - Analyse des fonctions désassemblées
 - Mise en forme du plan détaillé de l'article à partir de notes de brouillon et de snippets de code
 - Rephrasage, correction orthographique et grammaticale
+- Traduction intégrale en Anglais
 
 # Introduction
 
