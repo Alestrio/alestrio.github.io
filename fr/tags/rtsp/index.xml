@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Rtsp on Alestrio</title><link>https://www.alexislebel.fr/fr/tags/rtsp/</link><description>Recent content in Rtsp on Alestrio</description><generator>Hugo</generator><language>fr</language><lastBuildDate>Thu, 17 Dec 2026 00:00:00 +0000</lastBuildDate><atom:link href="https://www.alexislebel.fr/fr/tags/rtsp/index.xml" rel="self" type="application/rss+xml"/><item><title>[WIP] LSC 1080P : autopsie d’une caméra cloud Tuya trop bavarde</title><link>https://www.alexislebel.fr/fr/blog/lsc_camera_hacking_long/</link><pubDate>Thu, 25 Jun 2026 00:00:00 +0000</pubDate><guid>https://www.alexislebel.fr/fr/blog/lsc_camera_hacking_long/</guid><description>&lt;p&gt;Cet article existe aussi en version courte (lien)&lt;/p&gt;
+&lt;h1 id="transparence---utilisation-de-lia"&gt;Transparence - Utilisation de l&amp;rsquo;IA&lt;/h1&gt;
+&lt;p&gt;L&amp;rsquo;intelligence artificielle a été utilisée pour aider lors de l&amp;rsquo;enquête et de la rédaction de cet article, dans les cas suivants :&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;Recherche documentaire préliminaire&lt;/li&gt;
+&lt;li&gt;Analyse des fonctions désassemblées&lt;/li&gt;
+&lt;li&gt;Mise en forme du plan détaillé de l&amp;rsquo;article à partir de notes de brouillon et de snippets de code&lt;/li&gt;
+&lt;li&gt;Rephrasage, correction orthographique et grammaticale&lt;/li&gt;
+&lt;li&gt;Traduction intégrale en Anglais&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h1 id="introduction"&gt;Introduction&lt;/h1&gt;
+&lt;p&gt;Une caméra IP à une vingtaine d’euros, un flux vidéo accessible depuis Home Assistant… et des connexions permanentes vers Internet. C’est le point de départ de cette investigation sur une caméra &lt;strong&gt;LSC Smart Connect 1080P&lt;/strong&gt;, vendue chez Action et intégrée à l’écosystème Tuya.&lt;/p&gt;</description></item></channel></rss>
